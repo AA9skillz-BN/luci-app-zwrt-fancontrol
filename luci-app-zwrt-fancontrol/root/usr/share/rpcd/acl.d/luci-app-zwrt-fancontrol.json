@@ -1,0 +1,35 @@
+{
+	"luci-app-zwrt-fancontrol": {
+		"description": "Grant access to ZWRT Universal Fan Control",
+		"read": {
+			"ubus": {
+				"luci.zwrt_fancontrol": [
+					"status",
+					"history",
+					"logs",
+					"export_config"
+				]
+			},
+			"uci": [
+				"zwrt_fancontrol"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_fancontrol": [
+					"set_mode",
+					"set_config",
+					"apply_preset",
+					"selftest",
+					"service_action",
+					"import_config",
+					"reset_defaults",
+					"clear_logs"
+				]
+			},
+			"uci": [
+				"zwrt_fancontrol"
+			]
+		}
+	}
+}

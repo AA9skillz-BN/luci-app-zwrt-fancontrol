@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Lightweight compatibility bridge for legacy scripts / dashboards calling `airpi-fanctl status`.
+
+case "${1:-status}" in
+	status)
+		ucode -e '
+			import * as core from "zwrt_fan.core";
+			let st = core.build_status();
+			let m = st.fan.mode_effective || st.config.mode || "auto";
+			let cn = (m == "auto") ? "智能" : (m == "manual" ? "手动" : (m == "crit_guard" ? "高温守护" : (m == "selftest" ? "自检" : "兜底")));
+			print(sprintf("fanspd=%s\nmode=%s\nmode_cn=%s\ndaemon=%d\ntemp=%s\n",
+				st.fan.duty != null ? ("" + st.fan.duty) : "na",
+				m, cn, st.daemon_running ? 1 : 0,
+				st.thermal.peak_temp != null ? sprintf("%.1f", st.thermal.peak_temp) : "na"));
+		' 2>/dev/null
+		;;
+	*)
+		exec /usr/bin/zwrt-fanctl "$@"
+		;;
+esac

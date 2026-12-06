@@ -1,0 +1,49 @@
+# ZWRT 通用智能风扇温控配置 (/etc/config/zwrt_fancontrol)
+# 默认采用 ZWRT 均衡策略（平滑线性插值 + AP3000M 实测防抖基准：68°C / 迟滞 4°C / 保持 60s）
+
+config fan 'main'
+	option enabled '1'
+	option mode 'auto'
+	option manual_duty '128'
+	option curve_mode 'linear'
+	option preset 'balanced'
+	option curve_points '35:64 50:128 68:192 85:255'
+
+	# 兼容阶梯与迁移参考字段
+	option temp_low '50'
+	option temp_mid '68'
+	option temp_high '85'
+	option duty_idle '64'
+	option duty_low '128'
+	option duty_mid '192'
+	option duty_high '255'
+
+	# 驱动适配：auto | hwmon | cooling | pwmchip | softpwm
+	option driver 'auto'
+	option driver_path ''
+	option fan_gpio '540'
+	option fan_freq '15000'
+
+	# 采样、防抖与启动防停转脉冲
+	option poll_interval '5'
+	option hysteresis '4'
+	option min_hold '60'
+	option kickstart_enable '1'
+	option kickstart_duty '200'
+	option kickstart_sec '2'
+
+	# 三重安全保护（冷却优先）
+	option temp_crit '95'
+	option crit_guard '1'
+	option fail_duty '255'
+	option fail_count '3'
+	option stop_duty '64'
+
+	# 传感器仲裁（动态全量发现，排除列表留空表示全部有效热源参与仲裁）
+	option agg_mode 'max'
+	option modem_enable '1'
+	option slow_interval '30'
+	option disabled_sensors ''
+
+	# 诊断日志：0=关闭 1=仅错误 2=信息 3=调试
+	option log_level '1'

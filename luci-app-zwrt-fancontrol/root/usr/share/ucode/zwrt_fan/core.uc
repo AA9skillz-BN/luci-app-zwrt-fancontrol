@@ -1,0 +1,1487 @@
+'use strict';
+// SPDX-License-Identifier: MIT
+// ZWRT Universal Fan Control Core Engine (pure ucode)
+//
+// Shared by zwrt-fand (daemon), zwrt-fanctl (CLI), and rpcd zwrt-fancontrol.uc.
+// Hardware-agnostic across hwmon PWM, thermal cooling_device, sysfs pwmchip,
+// and optional GPIO soft-PWM (kmod-airpi-gpio-fan).
+
+import {
+	readfile, writefile, lsdir, stat, access, unlink, rename, mkdir, popen
+} from 'fs';
+import { cursor } from 'uci';
+
+export const VERSION = '1.0.0';
+export const CONFIG_PKG = 'zwrt_fancontrol';
+export const CONFIG_SEC = 'main';
+
+export const PRESETS = {
+	silent: {
+		id: 'silent',
+		name: '极致静音',
+		desc: '低负载低温降噪，适合夜间或桌面摆放',
+		curve_mode: 'linear',
+		curve_points: [
+			{ t: 45, d: 0 },
+			{ t: 58, d: 80 },
+			{ t: 74, d: 165 },
+			{ t: 88, d: 255 }
+		],
+		hysteresis: 5,
+		min_hold: 90,
+		kickstart_enable: true
+	},
+	balanced: {
+		id: 'balanced',
+		name: 'ZWRT 均衡',
+		desc: '推荐 · 继承 AP3000M 实测 68°C 防抖基准，静音与散热均衡',
+		curve_mode: 'linear',
+		curve_points: [
+			{ t: 35, d: 64 },
+			{ t: 50, d: 128 },
+			{ t: 68, d: 192 },
+			{ t: 85, d: 255 }
+		],
+		hysteresis: 4,
+		min_hold: 60,
+		kickstart_enable: true
+	},
+	performance: {
+		id: 'performance',
+		name: '强冷性能',
+		desc: '提前提升风速，适合 5G 高负载或高温机柜环境',
+		curve_mode: 'linear',
+		curve_points: [
+			{ t: 35, d: 96 },
+			{ t: 48, d: 160 },
+			{ t: 62, d: 215 },
+			{ t: 76, d: 255 }
+		],
+		hysteresis: 3,
+		min_hold: 30,
+		kickstart_enable: true
+	}
+};
+
+export function sys_root() {
+	let r = getenv('ZWRT_FAN_SYS_ROOT');
+	if (!r || r == '/')
+		return '';
+	return replace(r, /\/+$/, '');
+}
+
+export function run_dir() {
+	let d = getenv('ZWRT_FAN_RUN_DIR');
+	return (d && length(d) > 0) ? replace(d, /\/+$/, '') : '/tmp/zwrt-fan';
+}
+
+export function ensure_run_dir() {
+	let d = run_dir();
+	if (!stat(d))
+		mkdir(d, 493 /* 0755 */);
+	return d;
+}
+
+export function sys_path(p) {
+	return sys_root() + p;
+}
+
+export function clamp(val, lo, hi) {
+	if (val < lo)
+		return lo;
+	if (val > hi)
+		return hi;
+	return val;
+}
+
+export function round_int(v) {
+	if (v == null)
+		return 0;
+	return v >= 0 ? int(v + 0.5) : int(v - 0.5);
+}
+
+export function duty_to_pct(duty) {
+	if (duty == null)
+		return null;
+	return clamp(int((int(duty) * 100 + 127) / 255), 0, 100);
+}
+
+export function pct_to_duty(pct) {
+	return clamp(int((int(pct) * 255 + 50) / 100), 0, 255);
+}
+
+export function parse_int(v, fallback) {
+	if (type(v) == 'int')
+		return v;
+	if (type(v) == 'double') {
+		if (v != v)
+			return fallback;
+		return int(v);
+	}
+	if (type(v) == 'string') {
+		let s = trim(v);
+		if (match(s, /^-?\d+$/))
+			return int(s);
+	}
+	return fallback;
+}
+
+export function parse_num(v, fallback) {
+	if (type(v) == 'int' || type(v) == 'double') {
+		if (v != v)
+			return fallback;
+		return v + 0.0;
+	}
+	if (type(v) == 'string') {
+		let s = trim(v);
+		if (match(s, /^-?\d+(\.\d+)?$/))
+			return (+s);
+	}
+	return fallback;
+}
+
+export function parse_bool(v, fallback) {
+	if (type(v) == 'bool')
+		return v;
+	if (type(v) == 'int')
+		return v != 0;
+	if (type(v) == 'string') {
+		let s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off')
+			return false;
+	}
+	return fallback;
+}
+
+function read_trim(path) {
+	let raw = readfile(path);
+	if (raw == null)
+		return null;
+	return trim(replace(raw, /\x00/g, ''));
+}
+
+function atomic_write(path, content) {
+	ensure_run_dir();
+	let tmp = path + '.tmp';
+	if (writefile(tmp, content) == null)
+		return false;
+	if (rename(tmp, path) != true) {
+		unlink(tmp);
+		return writefile(path, content) != null;
+	}
+	return true;
+}
+
+function parse_json_safe(raw, fallback) {
+	if (!raw || length(trim(raw)) == 0)
+		return fallback;
+	try {
+		return json(raw);
+	} catch (e) {
+		return fallback;
+	}
+}
+
+function clone_points(pts) {
+	let out = [];
+	for (let p in pts)
+		push(out, { t: int(p.t), d: int(p.d) });
+	return out;
+}
+
+export function parse_curve_points(raw) {
+	let pts = [];
+	if (type(raw) == 'array') {
+		for (let item in raw) {
+			if (type(item) != 'object')
+				return null;
+			let t = parse_int(item.t, null);
+			let d = parse_int(item.d, null);
+			if (t == null || d == null)
+				return null;
+			push(pts, { t, d });
+		}
+	} else if (type(raw) == 'string') {
+		let tokens = split(replace(trim(raw), /\s+/g, ' '), ' ');
+		for (let tok in tokens) {
+			if (!tok)
+				continue;
+			let m = match(tok, /^(\d+):(\d+)$/);
+			if (!m)
+				return null;
+			push(pts, { t: int(m[1]), d: int(m[2]) });
+		}
+	} else {
+		return null;
+	}
+	if (length(pts) < 2 || length(pts) > 6)
+		return null;
+	for (let i = 0; i < length(pts); i++) {
+		let p = pts[i];
+		if (p.t < 0 || p.t > 120 || p.d < 0 || p.d > 255)
+			return null;
+		if (i > 0) {
+			if (p.t <= pts[i - 1].t)
+				return null;
+			if (p.d < pts[i - 1].d)
+				return null;
+		}
+	}
+	return pts;
+}
+
+export function format_curve_points(pts) {
+	let parts = [];
+	for (let p in pts)
+		push(parts, sprintf('%d:%d', int(p.t), int(p.d)));
+	return join(' ', parts);
+}
+
+export function default_config() {
+	return {
+		enabled: true,
+		mode: 'auto',
+		manual_duty: 128,
+		curve_mode: 'linear',
+		preset: 'balanced',
+		curve_points: clone_points(PRESETS.balanced.curve_points),
+		driver: 'auto',
+		driver_path: '',
+		fan_gpio: 540,
+		fan_freq: 15000,
+		poll_interval: 5,
+		hysteresis: 4,
+		min_hold: 60,
+		kickstart_enable: true,
+		kickstart_duty: 200,
+		kickstart_sec: 2,
+		temp_crit: 95,
+		crit_guard: true,
+		fail_duty: 255,
+		fail_count: 3,
+		stop_duty: 64,
+		agg_mode: 'max',
+		modem_enable: true,
+		slow_interval: 30,
+		disabled_sensors: [],
+		log_level: 1,
+		curve_warning: null
+	};
+}
+
+function parse_disabled_sensors(raw) {
+	let out = [];
+	let seen = {};
+	let list = type(raw) == 'array' ? raw : (type(raw) == 'string' ? split(replace(trim(raw), /\s+/g, ' '), ' ') : []);
+	for (let item in list) {
+		let s = trim('' + (item ?? ''));
+		if (length(s) > 0 && length(s) <= 96 && match(s, /^[A-Za-z0-9._:-]+$/) && !seen[s]) {
+			seen[s] = true;
+			push(out, s);
+		}
+	}
+	return out;
+}
+
+export function load_config(c_override) {
+	let cfg = default_config();
+	let c = c_override;
+	if (!c) {
+		try {
+			c = cursor();
+		} catch (e) {
+			return cfg;
+		}
+	}
+	let get = function(k) {
+		try {
+			return c.get(CONFIG_PKG, CONFIG_SEC, k);
+		} catch (e) {
+			return null;
+		}
+	};
+
+	cfg.enabled = parse_bool(get('enabled'), cfg.enabled);
+	let mode = get('mode');
+	if (mode == 'auto' || mode == 'manual')
+		cfg.mode = mode;
+	cfg.manual_duty = clamp(parse_int(get('manual_duty'), cfg.manual_duty), 0, 255);
+
+	let cm = get('curve_mode');
+	if (cm == 'linear' || cm == 'stepped')
+		cfg.curve_mode = cm;
+
+	let preset = get('preset');
+	if (preset == 'silent' || preset == 'balanced' || preset == 'performance' || preset == 'custom')
+		cfg.preset = preset;
+
+	let cp_raw = get('curve_points');
+	if (cp_raw != null && length(trim('' + cp_raw)) > 0) {
+		let parsed = parse_curve_points('' + cp_raw);
+		if (parsed) {
+			cfg.curve_points = parsed;
+		} else {
+			cfg.curve_warning = '温控曲线参数不合法（温度需严格递增、占空比单调不降），已自动回退 ZWRT 均衡曲线';
+			cfg.curve_points = clone_points(PRESETS.balanced.curve_points);
+		}
+	} else {
+		let tl = parse_int(get('temp_low'), null);
+		let tm = parse_int(get('temp_mid'), null);
+		let th = parse_int(get('temp_high'), null);
+		let di = parse_int(get('duty_idle'), null);
+		let dl = parse_int(get('duty_low'), null);
+		let dm = parse_int(get('duty_mid'), null);
+		let dh = parse_int(get('duty_high'), null);
+		if (tl != null && tm != null && th != null && di != null && dl != null && dm != null && dh != null) {
+			let t0 = tl > 15 ? (tl - 15) : (tl > 1 ? tl - 1 : 0);
+			let built = parse_curve_points([
+				{ t: t0, d: di },
+				{ t: tl, d: dl },
+				{ t: tm, d: dm },
+				{ t: th, d: dh }
+			]);
+			if (built)
+				cfg.curve_points = built;
+		}
+	}
+
+	let drv = get('driver');
+	if (drv == 'auto' || drv == 'hwmon' || drv == 'cooling' || drv == 'pwmchip' || drv == 'softpwm')
+		cfg.driver = drv;
+	let dp = trim('' + (get('driver_path') ?? ''));
+	if (length(dp) == 0 || (length(dp) <= 160 && match(dp, /^\/sys\/[A-Za-z0-9._\/:-]+$/)))
+		cfg.driver_path = dp;
+
+	cfg.fan_gpio = clamp(parse_int(get('fan_gpio'), cfg.fan_gpio), 0, 2048);
+	cfg.fan_freq = clamp(parse_int(get('fan_freq'), cfg.fan_freq), 256, 100000);
+	cfg.poll_interval = clamp(parse_int(get('poll_interval'), cfg.poll_interval), 2, 60);
+	cfg.hysteresis = clamp(parse_int(get('hysteresis'), cfg.hysteresis), 0, 20);
+	cfg.min_hold = clamp(parse_int(get('min_hold'), cfg.min_hold), 0, 600);
+	cfg.kickstart_enable = parse_bool(get('kickstart_enable'), cfg.kickstart_enable);
+	cfg.kickstart_duty = clamp(parse_int(get('kickstart_duty'), cfg.kickstart_duty), 64, 255);
+	cfg.kickstart_sec = clamp(parse_int(get('kickstart_sec'), cfg.kickstart_sec), 1, 10);
+	cfg.temp_crit = clamp(parse_int(get('temp_crit'), cfg.temp_crit), 60, 120);
+	cfg.crit_guard = parse_bool(get('crit_guard'), cfg.crit_guard);
+	cfg.fail_duty = clamp(parse_int(get('fail_duty'), cfg.fail_duty), 0, 255);
+	cfg.fail_count = clamp(parse_int(get('fail_count'), cfg.fail_count), 1, 20);
+	cfg.stop_duty = clamp(parse_int(get('stop_duty'), cfg.stop_duty), 0, 255);
+	cfg.modem_enable = parse_bool(get('modem_enable'), cfg.modem_enable);
+	cfg.slow_interval = clamp(parse_int(get('slow_interval'), cfg.slow_interval), 10, 300);
+	cfg.disabled_sensors = parse_disabled_sensors(get('disabled_sensors'));
+	cfg.log_level = clamp(parse_int(get('log_level'), cfg.log_level), 0, 3);
+	return cfg;
+}
+
+export function validate_config_patch(patch, base) {
+	let cfg = {};
+	for (let k in base)
+		cfg[k] = k == 'curve_points' ? clone_points(base[k]) : (k == 'disabled_sensors' ? slice(base[k], 0) : base[k]);
+	cfg.curve_warning = null;
+
+	if (type(patch) != 'object')
+		return { ok: false, error: '配置对象格式无效' };
+
+	if ('enabled' in patch)
+		cfg.enabled = parse_bool(patch.enabled, cfg.enabled);
+
+	if ('mode' in patch) {
+		if (patch.mode != 'auto' && patch.mode != 'manual')
+			return { ok: false, error: '运行模式仅支持 auto 或 manual' };
+		cfg.mode = patch.mode;
+	}
+
+	if ('manual_duty' in patch) {
+		let md = parse_int(patch.manual_duty, null);
+		if (md == null || md < 0 || md > 255)
+			return { ok: false, error: '手动占空比须在 0..255 之间' };
+		cfg.manual_duty = md;
+	}
+
+	if ('curve_mode' in patch) {
+		if (patch.curve_mode != 'linear' && patch.curve_mode != 'stepped')
+			return { ok: false, error: '曲线模式仅支持 linear 或 stepped' };
+		cfg.curve_mode = patch.curve_mode;
+	}
+
+	if ('preset' in patch) {
+		if (patch.preset != 'silent' && patch.preset != 'balanced' && patch.preset != 'performance' && patch.preset != 'custom')
+			return { ok: false, error: '未知预设名称' };
+		cfg.preset = patch.preset;
+	}
+
+	if ('curve_points' in patch) {
+		let pts = parse_curve_points(patch.curve_points);
+		if (!pts)
+			return { ok: false, error: '温控曲线无效：需 2~6 个控制点，温度(0..120°C)严格递增且占空比(0..255)单调不降' };
+		cfg.curve_points = pts;
+	}
+
+	if ('driver' in patch) {
+		if (patch.driver != 'auto' && patch.driver != 'hwmon' && patch.driver != 'cooling' && patch.driver != 'pwmchip' && patch.driver != 'softpwm')
+			return { ok: false, error: '驱动类型不受支持' };
+		cfg.driver = patch.driver;
+	}
+
+	if ('driver_path' in patch) {
+		let dp = trim('' + (patch.driver_path ?? ''));
+		if (length(dp) > 0 && (length(dp) > 160 || !match(dp, /^\/sys\/[A-Za-z0-9._\/:-]+$/)))
+			return { ok: false, error: '驱动路径必须为有效的 /sys/... 路径或留空' };
+		cfg.driver_path = dp;
+	}
+
+	let int_rules = [
+		[ 'fan_gpio', 0, 2048, 'GPIO 编号' ],
+		[ 'fan_freq', 256, 100000, '软 PWM 周期(μs)' ],
+		[ 'poll_interval', 2, 60, '采样周期(秒)' ],
+		[ 'hysteresis', 0, 20, '防抖迟滞(°C)' ],
+		[ 'min_hold', 0, 600, '最小保持时间(秒)' ],
+		[ 'kickstart_duty', 64, 255, '启动脉冲占空比' ],
+		[ 'kickstart_sec', 1, 10, '启动脉冲时长(秒)' ],
+		[ 'temp_crit', 60, 120, '高温守护阈值(°C)' ],
+		[ 'fail_duty', 0, 255, '失效兜底占空比' ],
+		[ 'fail_count', 1, 20, '连续失效计数' ],
+		[ 'stop_duty', 0, 255, '停机保底占空比' ],
+		[ 'slow_interval', 10, 300, '外部模组采样周期(秒)' ],
+		[ 'log_level', 0, 3, '日志等级' ]
+	];
+	for (let rule in int_rules) {
+		let k = rule[0];
+		if (k in patch) {
+			let v = parse_int(patch[k], null);
+			if (v == null || v < rule[1] || v > rule[2])
+				return { ok: false, error: sprintf('%s 超出允许范围 (%d..%d)', rule[3], rule[1], rule[2]) };
+			cfg[k] = v;
+		}
+	}
+
+	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable' ]) {
+		if (bk in patch)
+			cfg[bk] = parse_bool(patch[bk], cfg[bk]);
+	}
+
+	if ('disabled_sensors' in patch)
+		cfg.disabled_sensors = parse_disabled_sensors(patch.disabled_sensors);
+
+	let top_temp = cfg.curve_points[length(cfg.curve_points) - 1].t;
+	if (cfg.temp_crit < top_temp)
+		return { ok: false, error: sprintf('高温守护阈值 (%d°C) 不应低于曲线最高温控点 (%d°C)', cfg.temp_crit, top_temp) };
+
+	return { ok: true, cfg };
+}
+
+export function save_config(cfg, c_override) {
+	let c = c_override || cursor();
+	if (!c.get(CONFIG_PKG, CONFIG_SEC))
+		c.set(CONFIG_PKG, CONFIG_SEC, 'fan');
+
+	c.set(CONFIG_PKG, CONFIG_SEC, 'enabled', cfg.enabled ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'mode', cfg.mode);
+	c.set(CONFIG_PKG, CONFIG_SEC, 'manual_duty', '' + int(cfg.manual_duty));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'curve_mode', cfg.curve_mode);
+	c.set(CONFIG_PKG, CONFIG_SEC, 'preset', cfg.preset);
+	c.set(CONFIG_PKG, CONFIG_SEC, 'curve_points', format_curve_points(cfg.curve_points));
+
+	// Mirror legacy stepped keys for compatibility
+	let pts = cfg.curve_points;
+	let n = length(pts);
+	if (n >= 4) {
+		c.set(CONFIG_PKG, CONFIG_SEC, 'duty_idle', '' + pts[0].d);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'temp_low', '' + pts[1].t);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'duty_low', '' + pts[1].d);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'temp_mid', '' + pts[2].t);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'duty_mid', '' + pts[2].d);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'temp_high', '' + pts[n - 1].t);
+		c.set(CONFIG_PKG, CONFIG_SEC, 'duty_high', '' + pts[n - 1].d);
+	}
+
+	c.set(CONFIG_PKG, CONFIG_SEC, 'driver', cfg.driver);
+	c.set(CONFIG_PKG, CONFIG_SEC, 'driver_path', cfg.driver_path || '');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'fan_gpio', '' + int(cfg.fan_gpio));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'fan_freq', '' + int(cfg.fan_freq));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'poll_interval', '' + int(cfg.poll_interval));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'hysteresis', '' + int(cfg.hysteresis));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'min_hold', '' + int(cfg.min_hold));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_enable', cfg.kickstart_enable ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_duty', '' + int(cfg.kickstart_duty));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_sec', '' + int(cfg.kickstart_sec));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'temp_crit', '' + int(cfg.temp_crit));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'crit_guard', cfg.crit_guard ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'fail_duty', '' + int(cfg.fail_duty));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'fail_count', '' + int(cfg.fail_count));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'stop_duty', '' + int(cfg.stop_duty));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'agg_mode', cfg.agg_mode || 'max');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'modem_enable', cfg.modem_enable ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'slow_interval', '' + int(cfg.slow_interval));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'disabled_sensors', join(' ', cfg.disabled_sensors || []));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'log_level', '' + int(cfg.log_level));
+	c.commit(CONFIG_PKG);
+	return true;
+}
+
+export function signal_daemon_wake() {
+	ensure_run_dir();
+	let seq_path = run_dir() + '/cmd.seq';
+	let prev = parse_int(read_trim(seq_path), 0);
+	atomic_write(seq_path, sprintf('%d\n', prev + 1));
+	return prev + 1;
+}
+
+export function read_cmd_seq() {
+	return parse_int(read_trim(run_dir() + '/cmd.seq'), 0);
+}
+
+export function board_info() {
+	let board = read_trim(sys_path('/tmp/sysinfo/board_name')) || 'generic';
+	let model = read_trim(sys_path('/tmp/sysinfo/model')) || read_trim(sys_path('/proc/device-tree/model')) || board;
+	let sectors = parse_int(read_trim(sys_path('/sys/block/mmcblk0/size')), 0);
+	let is_ap3000m = (board == 'airpi,ap3000m');
+	let is_ap3000m_16g = is_ap3000m && sectors > 25000000;
+	return {
+		board_name: board,
+		model: model,
+		emmc_sectors: sectors,
+		is_ap3000m: is_ap3000m,
+		is_ap3000m_16g: is_ap3000m_16g
+	};
+}
+
+function find_hwmon_tach(hw_dir, pwm_idx) {
+	let direct = hw_dir + '/fan' + pwm_idx + '_input';
+	if (access(direct, 'r') == true)
+		return direct;
+	let files = lsdir(hw_dir) || [];
+	sort(files);
+	for (let f in files) {
+		if (match(f, /^fan\d+_input$/))
+			return hw_dir + '/' + f;
+	}
+	return null;
+}
+
+export function detect_adapters() {
+	let list = [];
+
+	// 1. hwmon PWM adapters (/sys/class/hwmon/hwmon*/pwm[1-9])
+	let hw_root = sys_path('/sys/class/hwmon');
+	let hw_dirs = lsdir(hw_root) || [];
+	sort(hw_dirs);
+	for (let h in hw_dirs) {
+		if (!match(h, /^hwmon\d+$/))
+			continue;
+		let dir = hw_root + '/' + h;
+		let name = read_trim(dir + '/name') || h;
+		let entries = lsdir(dir) || [];
+		sort(entries);
+		for (let f in entries) {
+			let m = match(f, /^pwm(\d+)$/);
+			if (!m)
+				continue;
+			let idx = m[1];
+			let logical_path = '/sys/class/hwmon/' + h + '/' + f;
+			let full_path = dir + '/' + f;
+			let en_full = dir + '/' + f + '_enable';
+			let en_logical = access(en_full, 'r') == true ? ('/sys/class/hwmon/' + h + '/' + f + '_enable') : null;
+			let rpm_full = find_hwmon_tach(dir, idx);
+			let rpm_logical = rpm_full ? substr(rpm_full, length(sys_root())) : null;
+			let is_pwmfan = (name == 'pwmfan' || name == 'pwm-fan');
+			push(list, {
+				id: 'hwmon:' + h + ':' + f,
+				type: 'hwmon',
+				type_label: 'hwmon 硬件 PWM',
+				name: name + ' (' + f + ')',
+				hw_name: name,
+				path: logical_path,
+				enable_path: en_logical,
+				rpm_path: rpm_logical,
+				period_path: null,
+				max_raw: 255,
+				priority: is_pwmfan ? 10 : 20,
+				writable: access(full_path, 'w') == true
+			});
+		}
+	}
+
+	// 2. GPIO soft-PWM adapter (/sys/kernel/duty_cycle, kmod-airpi-gpio-fan)
+	let soft_full = sys_path('/sys/kernel/duty_cycle');
+	if (stat(soft_full)) {
+		push(list, {
+			id: 'softpwm:airpi_gpio_fan',
+			type: 'softpwm',
+			type_label: 'GPIO 软 PWM',
+			name: 'airpi-gpio-fan (/sys/kernel/duty_cycle)',
+			hw_name: 'airpi_gpio_fan',
+			path: '/sys/kernel/duty_cycle',
+			enable_path: null,
+			rpm_path: null,
+			period_path: null,
+			max_raw: 255,
+			priority: 30,
+			writable: access(soft_full, 'w') == true
+		});
+	}
+
+	// 3. Raw sysfs pwmchip (/sys/class/pwm/pwmchip*/pwm*/duty_cycle)
+	let pwm_root = sys_path('/sys/class/pwm');
+	let chips = lsdir(pwm_root) || [];
+	sort(chips);
+	for (let chip in chips) {
+		if (!match(chip, /^pwmchip\d+$/))
+			continue;
+		let cdir = pwm_root + '/' + chip;
+		let chs = lsdir(cdir) || [];
+		sort(chs);
+		for (let ch in chs) {
+			if (!match(ch, /^pwm\d+$/))
+				continue;
+			let dc_full = cdir + '/' + ch + '/duty_cycle';
+			if (!stat(dc_full))
+				continue;
+			let period_logical = stat(cdir + '/' + ch + '/period') ? ('/sys/class/pwm/' + chip + '/' + ch + '/period') : null;
+			let en_logical = stat(cdir + '/' + ch + '/enable') ? ('/sys/class/pwm/' + chip + '/' + ch + '/enable') : null;
+			let period_val = period_logical ? parse_int(read_trim(sys_path(period_logical)), 0) : 0;
+			push(list, {
+				id: 'pwmchip:' + chip + ':' + ch,
+				type: 'pwmchip',
+				type_label: 'Sysfs PWM',
+				name: chip + '/' + ch,
+				hw_name: chip,
+				path: '/sys/class/pwm/' + chip + '/' + ch + '/duty_cycle',
+				enable_path: en_logical,
+				rpm_path: null,
+				period_path: period_logical,
+				max_raw: period_val > 0 ? period_val : 255,
+				priority: 40,
+				writable: access(dc_full, 'w') == true
+			});
+		}
+	}
+
+	// 4. Linux Thermal cooling_device (/sys/class/thermal/cooling_device*)
+	let th_root = sys_path('/sys/class/thermal');
+	let th_dirs = lsdir(th_root) || [];
+	sort(th_dirs);
+	for (let td in th_dirs) {
+		if (!match(td, /^cooling_device\d+$/))
+			continue;
+		let cdir = th_root + '/' + td;
+		let ctype = read_trim(cdir + '/type') || '';
+		if (!match(lc(ctype), /fan/))
+			continue;
+		let max_st = parse_int(read_trim(cdir + '/max_state'), 0);
+		if (max_st <= 0)
+			continue;
+		let cur_full = cdir + '/cur_state';
+		if (!stat(cur_full))
+			continue;
+		push(list, {
+			id: 'cooling:' + td,
+			type: 'cooling',
+			type_label: 'Thermal 散热档位',
+			name: ctype + ' (' + td + ', 0-' + max_st + ')',
+			hw_name: ctype,
+			path: '/sys/class/thermal/' + td + '/cur_state',
+			enable_path: null,
+			rpm_path: null,
+			period_path: null,
+			max_raw: max_st,
+			priority: 50,
+			writable: access(cur_full, 'w') == true
+		});
+	}
+
+	sort(list, function(a, b) {
+		if (a.priority != b.priority)
+			return a.priority - b.priority;
+		return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+	});
+	return list;
+}
+
+export function select_adapter(cfg, adapters, binfo) {
+	if (!adapters || length(adapters) == 0)
+		return null;
+
+	// Explicit path match
+	if (cfg.driver_path && length(cfg.driver_path) > 0) {
+		for (let a in adapters) {
+			if (a.path == cfg.driver_path)
+				return a;
+		}
+	}
+
+	// Explicit driver type match
+	if (cfg.driver && cfg.driver != 'auto') {
+		for (let a in adapters) {
+			if (a.type == cfg.driver && a.writable)
+				return a;
+		}
+		for (let a in adapters) {
+			if (a.type == cfg.driver)
+				return a;
+		}
+	}
+
+	// Auto mode: AP3000M 16GB prefers softpwm when available
+	if (binfo && binfo.is_ap3000m_16g) {
+		for (let a in adapters) {
+			if (a.type == 'softpwm' && a.writable)
+				return a;
+		}
+	}
+
+	// Auto mode: highest-priority writable adapter
+	for (let a in adapters) {
+		if (a.writable)
+			return a;
+	}
+	return adapters[0];
+}
+
+export function detect_driver_warnings(adapters, active) {
+	let warns = [];
+	let has_hwmon = false;
+	let has_softpwm = false;
+	for (let a in adapters) {
+		if (a.type == 'hwmon')
+			has_hwmon = true;
+		if (a.type == 'softpwm')
+			has_softpwm = true;
+	}
+	if (has_hwmon && has_softpwm) {
+		push(warns, '同时检测到硬件 PWM 与 GPIO 软 PWM 接口，建议卸载未使用的驱动以避免引脚冲突');
+	}
+	if (active && active.type == 'hwmon' && active.enable_path) {
+		let en = parse_int(read_trim(sys_path(active.enable_path)), null);
+		if (en != null && en != 1) {
+			push(warns, sprintf('当前 hwmon 接口 pwm_enable=%d（非手动接管态），写入占空比时将自动切换为 1', en));
+		}
+	}
+	if (!active) {
+		push(warns, '未探测到可用的风扇控制节点（hwmon / softpwm / pwmchip / cooling_device），仅保留温度监控');
+	} else if (!active.writable) {
+		push(warns, '当前风扇节点不可写：' + active.path);
+	}
+	return warns;
+}
+
+export function read_adapter_state(adapter) {
+	if (!adapter) {
+		return {
+			raw: null,
+			duty: null,
+			pct: null,
+			rpm: null,
+			pwm_enable: null
+		};
+	}
+	let raw = parse_int(read_trim(sys_path(adapter.path)), null);
+	let duty = null;
+	if (raw != null) {
+		if (adapter.type == 'hwmon' || adapter.type == 'softpwm') {
+			duty = clamp(raw, 0, 255);
+		} else if (adapter.type == 'cooling') {
+			let mx = adapter.max_raw > 0 ? adapter.max_raw : 1;
+			duty = clamp(int((raw * 255 + int(mx / 2)) / mx), 0, 255);
+		} else if (adapter.type == 'pwmchip') {
+			let period = adapter.period_path ? parse_int(read_trim(sys_path(adapter.period_path)), 0) : adapter.max_raw;
+			if (period > 255)
+				duty = clamp(int((raw * 255 + int(period / 2)) / period), 0, 255);
+			else
+				duty = clamp(raw, 0, 255);
+		}
+	}
+	let rpm = null;
+	if (adapter.rpm_path) {
+		let r = parse_int(read_trim(sys_path(adapter.rpm_path)), null);
+		if (r != null && r >= 0 && r <= 30000)
+			rpm = r;
+	}
+	let pwm_enable = null;
+	if (adapter.enable_path)
+		pwm_enable = parse_int(read_trim(sys_path(adapter.enable_path)), null);
+
+	return {
+		raw: raw,
+		duty: duty,
+		pct: duty_to_pct(duty),
+		rpm: rpm,
+		pwm_enable: pwm_enable
+	};
+}
+
+export function write_adapter_duty(adapter, duty) {
+	let target = clamp(int(duty), 0, 255);
+	if (!adapter)
+		return { ok: false, error: '无可用风扇驱动接口', target_duty: target, actual_duty: null, readback_ok: false };
+
+	let full_path = sys_path(adapter.path);
+	let raw_to_write = target;
+
+	if (adapter.type == 'hwmon') {
+		if (adapter.enable_path) {
+			let en_full = sys_path(adapter.enable_path);
+			let cur_en = parse_int(read_trim(en_full), null);
+			if (cur_en != null && cur_en != 1 && access(en_full, 'w') == true)
+				writefile(en_full, '1\n');
+		}
+		raw_to_write = target;
+	} else if (adapter.type == 'softpwm') {
+		raw_to_write = target;
+	} else if (adapter.type == 'cooling') {
+		let mx = adapter.max_raw > 0 ? adapter.max_raw : 1;
+		raw_to_write = clamp(int((target * mx + 127) / 255), 0, mx);
+	} else if (adapter.type == 'pwmchip') {
+		let period = adapter.period_path ? parse_int(read_trim(sys_path(adapter.period_path)), 0) : adapter.max_raw;
+		if (period > 255)
+			raw_to_write = clamp(int((target * period + 127) / 255), 0, period);
+		else
+			raw_to_write = target;
+		if (adapter.enable_path) {
+			let en_full = sys_path(adapter.enable_path);
+			let cur_en = parse_int(read_trim(en_full), null);
+			if (cur_en == 0 && access(en_full, 'w') == true)
+				writefile(en_full, '1\n');
+		}
+	}
+
+	if (writefile(full_path, sprintf('%d\n', raw_to_write)) == null) {
+		return {
+			ok: false,
+			error: '写入风扇接口失败：' + adapter.path,
+			target_duty: target,
+			actual_duty: null,
+			readback_ok: false
+		};
+	}
+
+	let rb = read_adapter_state(adapter);
+	let diff = (rb.raw != null) ? (rb.raw - raw_to_write) : 999;
+	if (diff < 0)
+		diff = -diff;
+	let tol = (adapter.type == 'pwmchip' && adapter.max_raw > 255) ? int(adapter.max_raw / 100) + 2 : 2;
+	return {
+		ok: true,
+		target_duty: target,
+		written_raw: raw_to_write,
+		actual_raw: rb.raw,
+		actual_duty: rb.duty,
+		rpm: rb.rpm,
+		readback_ok: diff <= tol
+	};
+}
+
+function norm_key(s) {
+	return replace(lc(trim('' + (s || ''))), /[^a-z0-9]+/g, '_');
+}
+
+function classify_sensor(hw_name, label, idx) {
+	let n = lc(hw_name || '');
+	let l = lc(label || '');
+	let combined = n + ' ' + l;
+
+	if (match(n, /^mt79.*phy0$/) || match(combined, /phy0|2\.4g|2g/))
+		return { category: 'wifi', display: label ? ('Wi-Fi 2.4G · ' + label) : 'Wi-Fi 2.4G' };
+	if (match(n, /^mt79.*phy1$/) || match(combined, /phy1|5g/))
+		return { category: 'wifi', display: label ? ('Wi-Fi 5G · ' + label) : 'Wi-Fi 5G' };
+	if (match(combined, /mt79|ath|iwlwifi|wlan|wifi/))
+		return { category: 'wifi', display: label || ('Wi-Fi · ' + hw_name) };
+	if (match(combined, /mdio|phy|eth|mt7530|switch|gmac/))
+		return { category: 'phy', display: label || ('以太网 PHY · ' + hw_name) };
+	if (match(combined, /nvme|drivetemp|sata|ssd/))
+		return { category: 'storage', display: label || ('存储 · ' + hw_name) };
+	if (match(combined, /cpu|coretemp|k10temp|soc|x86_pkg|acpitz|package|bigcore|littlecore/)) {
+		let lbl = label ? ('CPU · ' + label) : (idx > 1 ? ('CPU #' + idx) : 'CPU / SoC');
+		return { category: 'cpu', display: lbl };
+	}
+	return {
+		category: 'board',
+		display: label || (idx > 1 ? (hw_name + ' #' + idx) : hw_name)
+	};
+}
+
+function normalize_temp_c(raw_num) {
+	if (raw_num == null)
+		return null;
+	let v = raw_num;
+	if (v > 1000 || v < -1000)
+		v = v / 1000.0;
+	return round_int(v * 10.0) / 10.0;
+}
+
+function validate_temp_reading(temp_c) {
+	if (temp_c == null)
+		return { valid: false, reason: '读取失败' };
+	if (temp_c == 0)
+		return { valid: false, reason: '读数为 0°C（传感器未校准或未接线，已排除仲裁）' };
+	if (temp_c < 1.0)
+		return { valid: false, reason: '读数异常偏低（已排除仲裁）' };
+	if (temp_c > 150.0)
+		return { valid: false, reason: '读数超出有效量程（已排除仲裁）' };
+	return { valid: true, reason: null };
+}
+
+function run_cmd_out(cmd) {
+	let fd = popen(cmd, 'r');
+	if (!fd)
+		return '';
+	let out = fd.read('all') || '';
+	fd.close();
+	return out;
+}
+
+function read_modem_temp_live() {
+	// Optional override for deterministic testing
+	let fake_modem = read_trim(sys_path('/tmp/zwrt-fan-mock-modem-temp'));
+	if (fake_modem != null && length(fake_modem) > 0) {
+		let v = parse_num(fake_modem, null);
+		if (v != null)
+			return { found: true, source: 'mock', temp_c: normalize_temp_c(v) };
+	}
+
+	// Skip host external commands when running against a virtualized sys_root
+	if (length(sys_root()) > 0)
+		return { found: false, source: null, temp_c: null };
+
+	// 1. fm350d (AP3000M & Fibocom FM350-GL)
+	if (access('/usr/sbin/fm350d', 'x') == true || access('/usr/bin/fm350d', 'x') == true) {
+		let raw = run_cmd_out('timeout 3 fm350d status 2>/dev/null');
+		let parsed = parse_json_safe(raw, null);
+		let t = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature.modem : null;
+		let num = parse_num(t, null);
+		if (num != null)
+			return { found: true, source: 'fm350d', temp_c: normalize_temp_c(num) };
+		return { found: true, source: 'fm350d', temp_c: null };
+	}
+
+	// 2. ubus modem_ctrl fallback (other 5G CPE plugins)
+	let mraw = run_cmd_out('timeout 2 ubus call modem_ctrl info 2>/dev/null');
+	if (length(trim(mraw)) > 0) {
+		let mp = parse_json_safe(mraw, null);
+		if (mp) {
+			let num = parse_num(mp.temperature ?? mp.temp ?? mp.modem_temp, null);
+			return { found: true, source: 'modem_ctrl', temp_c: num != null ? normalize_temp_c(num) : null };
+		}
+	}
+
+	return { found: false, source: null, temp_c: null };
+}
+
+export function discover_and_read_sensors(cfg, modem_cache, now) {
+	let ts = now || time();
+	let disabled = {};
+	for (let id in (cfg.disabled_sensors || []))
+		disabled[id] = true;
+
+	let sensors = [];
+	let seen_norm = {};
+
+	// 1. hwmon temperature inputs
+	let hw_root = sys_path('/sys/class/hwmon');
+	let hw_dirs = lsdir(hw_root) || [];
+	sort(hw_dirs);
+	for (let h in hw_dirs) {
+		if (!match(h, /^hwmon\d+$/))
+			continue;
+		let dir = hw_root + '/' + h;
+		let hw_name = read_trim(dir + '/name') || h;
+		let entries = lsdir(dir) || [];
+		sort(entries);
+		for (let f in entries) {
+			let m = match(f, /^temp(\d+)_input$/);
+			if (!m)
+				continue;
+			let idx = int(m[1]);
+			let label = read_trim(dir + '/temp' + idx + '_label');
+			let raw_val = parse_num(read_trim(dir + '/' + f), null);
+			let temp_c = normalize_temp_c(raw_val);
+			let check = validate_temp_reading(temp_c);
+			let cls = classify_sensor(hw_name, label, idx);
+			let nk = norm_key(hw_name);
+			seen_norm[nk] = true;
+			let id = 'hwmon:' + nk + ':temp' + idx;
+			let en = !disabled[id];
+			push(sensors, {
+				id: id,
+				name: cls.display,
+				hw_name: hw_name,
+				category: cls.category,
+				path: '/sys/class/hwmon/' + h + '/' + f,
+				temp_c: temp_c,
+				valid: check.valid,
+				enabled: en,
+				active: check.valid && en,
+				reason: !en ? '已手动排除温控仲裁' : check.reason
+			});
+		}
+	}
+
+	// 2. thermal_zone sensors (deduplicated against hwmon)
+	let th_root = sys_path('/sys/class/thermal');
+	let th_dirs = lsdir(th_root) || [];
+	sort(th_dirs);
+	for (let td in th_dirs) {
+		if (!match(td, /^thermal_zone\d+$/))
+			continue;
+		let dir = th_root + '/' + td;
+		let ztype = read_trim(dir + '/type') || td;
+		let nk = norm_key(ztype);
+		if (seen_norm[nk])
+			continue;
+		let raw_val = parse_num(read_trim(dir + '/temp'), null);
+		let temp_c = normalize_temp_c(raw_val);
+		let check = validate_temp_reading(temp_c);
+		let cls = classify_sensor(ztype, null, 1);
+		let id = 'tz:' + nk;
+		let en = !disabled[id];
+		push(sensors, {
+			id: id,
+			name: cls.display,
+			hw_name: ztype,
+			category: cls.category,
+			path: '/sys/class/thermal/' + td + '/temp',
+			temp_c: temp_c,
+			valid: check.valid,
+			enabled: en,
+			active: check.valid && en,
+			reason: !en ? '已手动排除温控仲裁' : check.reason
+		});
+	}
+
+	// 3. Optional 5G Modem temperature (low-frequency cached)
+	if (cfg.modem_enable) {
+		let cache = modem_cache || {};
+		let need_refresh = (cache.ts == null) || ((ts - cache.ts) >= (cfg.slow_interval || 30));
+		if (need_refresh) {
+			let res = read_modem_temp_live();
+			cache.ts = ts;
+			cache.found = res.found;
+			cache.source = res.source;
+			cache.temp_c = res.temp_c;
+		}
+		if (cache.found) {
+			let id = 'modem:5g';
+			let en = !disabled[id];
+			let check = validate_temp_reading(cache.temp_c);
+			push(sensors, {
+				id: id,
+				name: '5G 模组',
+				hw_name: cache.source || 'modem',
+				category: 'modem',
+				path: cache.source == 'fm350d' ? 'fm350d status' : (cache.source || 'modem'),
+				temp_c: cache.temp_c,
+				valid: check.valid,
+				enabled: en,
+				active: check.valid && en,
+				age_sec: ts - (cache.ts || ts),
+				reason: !en ? '已手动排除温控仲裁' : check.reason
+			});
+		}
+	}
+
+	// Aggregate peak temperature across active sensors
+	let peak_temp = null;
+	let dominant = null;
+	let valid_count = 0;
+	let active_count = 0;
+	for (let s in sensors) {
+		if (s.valid)
+			valid_count++;
+		if (s.active) {
+			active_count++;
+			if (peak_temp == null || s.temp_c > peak_temp) {
+				peak_temp = s.temp_c;
+				dominant = s;
+			}
+		}
+	}
+
+	for (let s in sensors)
+		s.is_dominant = (dominant != null && s.id == dominant.id);
+
+	return {
+		sensors: sensors,
+		peak_temp: peak_temp,
+		dominant_id: dominant ? dominant.id : null,
+		dominant_name: dominant ? dominant.name : null,
+		valid_count: valid_count,
+		active_count: active_count,
+		total_count: length(sensors)
+	};
+}
+
+export function eval_linear_raw(temp, pts) {
+	let n = length(pts);
+	if (temp <= pts[0].t)
+		return pts[0].d;
+	if (temp >= pts[n - 1].t)
+		return pts[n - 1].d;
+	for (let i = 0; i < n - 1; i++) {
+		let a = pts[i];
+		let b = pts[i + 1];
+		if (temp >= a.t && temp <= b.t) {
+			let ratio = (temp - a.t) / (b.t - a.t);
+			return clamp(round_int(a.d + ratio * (b.d - a.d)), 0, 255);
+		}
+	}
+	return pts[n - 1].d;
+}
+
+export function eval_stepped_band(temp, pts) {
+	// pts[0] is idle floor; pts[1..n-1] are ascending threshold bands
+	let n = length(pts);
+	let band = 0;
+	for (let i = 1; i < n; i++) {
+		if (temp >= pts[i].t)
+			band = i;
+	}
+	return band;
+}
+
+function eval_temp_for_duty_linear(duty, pts) {
+	let n = length(pts);
+	if (duty <= pts[0].d)
+		return pts[0].t;
+	if (duty >= pts[n - 1].d)
+		return pts[n - 1].t;
+	for (let i = 0; i < n - 1; i++) {
+		let a = pts[i];
+		let b = pts[i + 1];
+		if (duty >= a.d && duty <= b.d) {
+			if (b.d == a.d)
+				return a.t;
+			return a.t + ((duty - a.d) * (b.t - a.t)) / (b.d - a.d);
+		}
+	}
+	return pts[n - 1].t;
+}
+
+export function compute_control(cfg, summary, ctrl, now) {
+	let ts = now || time();
+	let pts = cfg.curve_points;
+	let out = {
+		target_duty: cfg.stop_duty,
+		reason: '',
+		mode_effective: cfg.mode,
+		crit_active: false,
+		fail_safe_active: false,
+		selftest_active: false,
+		selftest_remaining: 0,
+		need_kickstart: false,
+		hold_remaining: 0,
+		band_idx: ctrl.band_idx ?? 0
+	};
+
+	// 1. Hardware 5s self-test override
+	if (ctrl.selftest_until && ts < ctrl.selftest_until) {
+		out.target_duty = ctrl.selftest_duty ?? 255;
+		out.mode_effective = 'selftest';
+		out.selftest_active = true;
+		out.selftest_remaining = ctrl.selftest_until - ts;
+		out.reason = sprintf('硬件满速自检中（剩余 %ds）', out.selftest_remaining);
+		ctrl.last_duty = out.target_duty;
+		return out;
+	}
+
+	// 2. Critical thermal guard (overrides even manual mode!)
+	if (cfg.crit_guard && summary.peak_temp != null && summary.peak_temp >= cfg.temp_crit) {
+		out.target_duty = 255;
+		out.mode_effective = 'crit_guard';
+		out.crit_active = true;
+		out.reason = sprintf('高温守护触发：%.1f°C ≥ %d°C，强制全速', summary.peak_temp, cfg.temp_crit);
+		ctrl.fail_streak = 0;
+		ctrl.crit_latched = true;
+		ctrl.last_duty = 255;
+		ctrl.last_change_ts = ts;
+		return out;
+	}
+
+	// Release critical latch only after cooling below temp_crit - hysteresis
+	if (ctrl.crit_latched) {
+		let release_t = cfg.temp_crit - (cfg.hysteresis > 0 ? cfg.hysteresis : 2);
+		if (summary.peak_temp != null && summary.peak_temp > release_t) {
+			out.target_duty = 255;
+			out.mode_effective = 'crit_guard';
+			out.crit_active = true;
+			out.reason = sprintf('高温守护维持中（降至 %d°C 以下恢复）', release_t);
+			return out;
+		}
+		ctrl.crit_latched = false;
+	}
+
+	// 3. Manual mode
+	if (cfg.mode == 'manual') {
+		ctrl.fail_streak = 0;
+		let prev = ctrl.last_written_duty;
+		out.target_duty = clamp(cfg.manual_duty, 0, 255);
+		out.mode_effective = 'manual';
+		out.reason = out.target_duty == 0
+			? '手动停转（高温守护仍武装）'
+			: sprintf('手动固定转速 · %d%% (PWM %d)', duty_to_pct(out.target_duty), out.target_duty);
+		if (cfg.kickstart_enable && prev === 0 && out.target_duty > 0 && out.target_duty < cfg.kickstart_duty)
+			out.need_kickstart = true;
+		ctrl.last_duty = out.target_duty;
+		ctrl.last_change_ts = ts;
+		return out;
+	}
+
+	// 4. Sensor failure failsafe
+	if (summary.peak_temp == null) {
+		ctrl.fail_streak = (ctrl.fail_streak || 0) + 1;
+		if (ctrl.fail_streak >= cfg.fail_count) {
+			out.target_duty = cfg.fail_duty;
+			out.mode_effective = 'failsafe';
+			out.fail_safe_active = true;
+			out.reason = sprintf('连续 %d 轮无有效温度读数，启用安全兜底 (PWM %d)', ctrl.fail_streak, cfg.fail_duty);
+			ctrl.last_duty = out.target_duty;
+			return out;
+		}
+		out.target_duty = ctrl.last_duty != null ? ctrl.last_duty : cfg.stop_duty;
+		out.reason = sprintf('等待有效传感器读数 (%d/%d)，保持当前转速', ctrl.fail_streak, cfg.fail_count);
+		return out;
+	}
+	ctrl.fail_streak = 0;
+
+	// 5. Auto curve evaluation (linear or stepped)
+	let temp = summary.peak_temp;
+	let cur_duty = ctrl.last_duty;
+	let last_ts = ctrl.last_change_ts || 0;
+	let elapsed = last_ts > 0 ? (ts - last_ts) : cfg.min_hold;
+	let hold_rem = elapsed < cfg.min_hold ? (cfg.min_hold - elapsed) : 0;
+
+	if (cfg.curve_mode == 'stepped') {
+		let desired_band = eval_stepped_band(temp, pts);
+		let cur_band = ctrl.band_idx;
+		if (cur_band == null || cur_band < 0 || cur_band >= length(pts)) {
+			cur_band = desired_band;
+			ctrl.last_change_ts = ts;
+		} else if (desired_band > cur_band) {
+			// Rising temperature: step up immediately
+			cur_band = desired_band;
+			ctrl.last_change_ts = ts;
+		} else if (desired_band < cur_band) {
+			// Cooling: enforce hysteresis AND min_hold
+			let drop_band = cur_band;
+			while (drop_band > desired_band) {
+				let threshold = pts[drop_band].t - cfg.hysteresis;
+				if (temp <= threshold)
+					drop_band--;
+				else
+					break;
+			}
+			if (drop_band < cur_band) {
+				if (hold_rem == 0) {
+					cur_band = drop_band;
+					ctrl.last_change_ts = ts;
+				} else {
+					out.hold_remaining = hold_rem;
+				}
+			}
+		}
+		ctrl.band_idx = cur_band;
+		out.band_idx = cur_band;
+		out.target_duty = pts[cur_band].d;
+		out.reason = out.hold_remaining > 0
+			? sprintf('阶梯温控 · 档位 %d（降速防抖保持剩余 %ds）', cur_band, out.hold_remaining)
+			: sprintf('阶梯温控 · 档位 %d（%.1f°C -> %d%%）', cur_band, temp, duty_to_pct(out.target_duty));
+	} else {
+		// Smooth Linear Interpolation with anti-jitter deadband + cooling hysteresis + min_hold
+		let raw_target = eval_linear_raw(temp, pts);
+		if (cur_duty == null) {
+			cur_duty = raw_target;
+			ctrl.last_change_ts = ts;
+		} else if (raw_target > cur_duty) {
+			// Heating: respond promptly (deadband 3 PWM unless maxing out)
+			if ((raw_target - cur_duty) >= 3 || raw_target == 255 || cur_duty == 0) {
+				cur_duty = raw_target;
+				ctrl.last_change_ts = ts;
+			}
+		} else if (raw_target < cur_duty) {
+			let cur_equiv_temp = eval_temp_for_duty_linear(cur_duty, pts);
+			if (temp <= (cur_equiv_temp - cfg.hysteresis)) {
+				if (hold_rem == 0) {
+					cur_duty = raw_target;
+					ctrl.last_change_ts = ts;
+				} else {
+					out.hold_remaining = hold_rem;
+				}
+			}
+		}
+		out.target_duty = cur_duty;
+		out.reason = out.hold_remaining > 0
+			? sprintf('平滑温控 · %.1f°C（降速保持剩余 %ds）', temp, out.hold_remaining)
+			: sprintf('平滑线性温控 · %.1f°C -> %d%%', temp, duty_to_pct(out.target_duty));
+	}
+
+	// 6. Startup Kickstart anti-stall check
+	if (cfg.kickstart_enable && ctrl.last_written_duty === 0 && out.target_duty > 0 && out.target_duty < cfg.kickstart_duty)
+		out.need_kickstart = true;
+
+	ctrl.last_duty = out.target_duty;
+	return out;
+}
+
+export function write_state(st) {
+	return atomic_write(run_dir() + '/state.json', sprintf('%J\n', st));
+}
+
+export function read_state() {
+	return parse_json_safe(readfile(run_dir() + '/state.json'), null);
+}
+
+export function read_history() {
+	let h = parse_json_safe(readfile(run_dir() + '/history.json'), null);
+	return type(h) == 'array' ? h : [];
+}
+
+export function append_history(ts, peak_temp, duty, rpm, force) {
+	let hist = read_history();
+	let n = length(hist);
+	let t10 = peak_temp != null ? round_int(peak_temp * 10.0) : null;
+	if (!force && n > 0) {
+		let last = hist[n - 1];
+		if ((ts - last[0]) < 10 && last[2] == duty)
+			return hist;
+	}
+	push(hist, [ ts, t10, duty, rpm ]);
+	if (length(hist) > 180)
+		hist = slice(hist, length(hist) - 180);
+	atomic_write(run_dir() + '/history.json', sprintf('%J\n', hist));
+	return hist;
+}
+
+export function log_path() {
+	return run_dir() + '/fan.log';
+}
+
+export function log_event(cfg, level, msg) {
+	let max_lvl = cfg ? (cfg.log_level ?? 1) : 1;
+	if (max_lvl <= 0 || level > max_lvl)
+		return;
+	ensure_run_dir();
+	let lt = localtime(time());
+	let tag = level == 1 ? 'ERR' : (level == 2 ? 'INF' : 'DBG');
+	let line = sprintf('%02d-%02d %02d:%02d:%02d [%s] %s',
+		lt.mon, lt.mday, lt.hour, lt.min, lt.sec, tag, msg);
+	let existing = readfile(log_path()) || '';
+	let lines = length(existing) > 0 ? split(trim(existing), '\n') : [];
+	push(lines, line);
+	if (length(lines) > 200)
+		lines = slice(lines, length(lines) - 200);
+	atomic_write(log_path(), join('\n', lines) + '\n');
+}
+
+export function read_logs(limit) {
+	let raw = readfile(log_path()) || '';
+	if (length(trim(raw)) == 0)
+		return [];
+	let lines = split(trim(raw), '\n');
+	let lim = limit || 120;
+	if (length(lines) > lim)
+		lines = slice(lines, length(lines) - lim);
+	return lines;
+}
+
+export function clear_logs() {
+	unlink(log_path());
+	return true;
+}
+
+export function is_daemon_alive(st, now) {
+	let ts = now || time();
+	if (!st || !st.ts || !st.pid)
+		return false;
+	if ((ts - st.ts) > 90)
+		return false;
+	if (length(sys_root()) > 0)
+		return true;
+	return stat('/proc/' + st.pid) != null;
+}
+
+export function request_selftest(duration_sec, duty) {
+	ensure_run_dir();
+	let sec = clamp(parse_int(duration_sec, 5), 2, 15);
+	let d = clamp(parse_int(duty, 255), 64, 255);
+	let payload = { until: time() + sec, duty: d, duration: sec };
+	atomic_write(run_dir() + '/selftest.json', sprintf('%J\n', payload));
+	signal_daemon_wake();
+	return payload;
+}
+
+export function read_selftest_req() {
+	return parse_json_safe(readfile(run_dir() + '/selftest.json'), null);
+}
+
+export function clear_selftest_req() {
+	unlink(run_dir() + '/selftest.json');
+}
+
+export function build_status(c_override) {
+	let now = time();
+	let cfg = load_config(c_override);
+	let binfo = board_info();
+	let adapters = detect_adapters();
+	let active = select_adapter(cfg, adapters, binfo);
+	let warnings = detect_driver_warnings(adapters, active);
+	if (cfg.curve_warning)
+		push(warnings, cfg.curve_warning);
+
+	let st = read_state();
+	let daemon_running = is_daemon_alive(st, now);
+	let live_hw = read_adapter_state(active);
+
+	// Prefer fresh daemon snapshot if alive (< 30s), otherwise probe live sensors directly
+	let sensors_summary;
+	if (daemon_running && st && st.sensors && (now - st.ts) <= 30) {
+		sensors_summary = {
+			sensors: st.sensors,
+			peak_temp: st.peak_temp,
+			dominant_id: st.dominant_id,
+			dominant_name: st.dominant_name,
+			valid_count: st.valid_count ?? 0,
+			active_count: st.active_count ?? 0,
+			total_count: length(st.sensors)
+		};
+	} else {
+		sensors_summary = discover_and_read_sensors(cfg, {}, now);
+	}
+
+	let cur_duty = live_hw.duty != null ? live_hw.duty : (st ? st.actual_duty : null);
+	let cur_pct = duty_to_pct(cur_duty);
+	let selftest_req = read_selftest_req();
+	let st_rem = (selftest_req && selftest_req.until > now) ? (selftest_req.until - now) : 0;
+
+	return {
+		version: VERSION,
+		ts: now,
+		daemon_running: daemon_running,
+		daemon_pid: daemon_running && st ? st.pid : null,
+		daemon_uptime: daemon_running && st && st.started_ts ? (now - st.started_ts) : 0,
+		board: binfo,
+		config: cfg,
+		presets: PRESETS,
+		active_adapter: active,
+		adapters: adapters,
+		warnings: warnings,
+		fan: {
+			duty: cur_duty,
+			pct: cur_pct,
+			target_duty: st ? st.target_duty : cur_duty,
+			raw: live_hw.raw,
+			rpm: live_hw.rpm,
+			pwm_enable: live_hw.pwm_enable,
+			readback_ok: st ? (st.readback_ok !== false) : true,
+			mode_effective: st_rem > 0 ? 'selftest' : (daemon_running && st ? st.mode_effective : cfg.mode),
+			reason: st_rem > 0
+				? sprintf('硬件满速自检中（剩余 %ds）', st_rem)
+				: (daemon_running && st ? (st.reason || '') : (cfg.enabled ? '守护进程未运行，显示实时硬件读数' : '温控服务已禁用')),
+			crit_active: daemon_running && st ? !!st.crit_active : false,
+			fail_safe_active: daemon_running && st ? !!st.fail_safe_active : false,
+			kickstart_active: daemon_running && st ? !!st.kickstart_active : false,
+			hold_remaining: daemon_running && st ? (st.hold_remaining || 0) : 0,
+			selftest_remaining: st_rem
+		},
+		thermal: sensors_summary
+	};
+}

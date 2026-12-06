@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# First-boot / upgrade migration from legacy airpi-fan -> zwrt_fancontrol (idempotent).
+
+set -u
+
+NEW_CFG="/etc/config/zwrt_fancontrol"
+OLD_CFG="/etc/config/airpi-fan"
+
+# Stop and disable legacy airpi-fancontrol daemon so two controllers never fight over PWM.
+if [ -x /etc/init.d/airpi-fancontrol ]; then
+	/etc/init.d/airpi-fancontrol stop >/dev/null 2>&1 || true
+	/etc/init.d/airpi-fancontrol disable >/dev/null 2>&1 || true
+fi
+
+if [ ! -f "$NEW_CFG" ]; then
+	cat <<'EOF' > "$NEW_CFG"
+config fan 'main'
+	option enabled '1'
+	option mode 'auto'
+	option manual_duty '128'
+	option curve_mode 'linear'
+	option preset 'balanced'
+	option curve_points '35:64 50:128 68:192 85:255'
+	option driver 'auto'
+	option poll_interval '5'
+	option hysteresis '4'
+	option min_hold '60'
+	option kickstart_enable '1'
+	option kickstart_duty '200'
+	option kickstart_sec '2'
+	option temp_crit '95'
+	option crit_guard '1'
+	option fail_duty '255'
+	option fail_count '3'
+	option stop_duty '64'
+	option agg_mode 'max'
+	option modem_enable '1'
+	option slow_interval '30'
+	option log_level '1'
+EOF
+fi
+
+if [ -f "$OLD_CFG" ] && [ "$(uci -q get zwrt_fancontrol.main.migrated 2>/dev/null || true)" != "1" ]; then
+	is_uint() {
+		case "$1" in
+			''|*[!0-9]*) return 1 ;;
+			*) return 0 ;;
+		esac
+	}
+
+	old_driver=$(uci -q get airpi-fan.settings.fan_driver 2>/dev/null || true)
+	case "$old_driver" in
+		pwm) uci set zwrt_fancontrol.main.driver='hwmon' ;;
+		softpwm) uci set zwrt_fancontrol.main.driver='softpwm' ;;
+		auto) uci set zwrt_fancontrol.main.driver='auto' ;;
+	esac
+
+	for pair in \
+		"fan_gpio:fan_gpio" \
+		"fan_freq:fan_freq" \
+		"hysteresis:hysteresis" \
+		"min_hold:min_hold" \
+		"temp_crit:temp_crit" \
+		"crit_guard:crit_guard" \
+		"fail_duty:fail_duty" \
+		"fail_count:fail_count" \
+		"stop_duty:stop_duty" \
+		"slow_interval:slow_interval" \
+		"log_level:log_level" \
+		"src_modem:modem_enable"; do
+		old_k=${pair%%:*}
+		new_k=${pair#*:}
+		val=$(uci -q get "airpi-fan.settings.${old_k}" 2>/dev/null || true)
+		if is_uint "$val"; then
+			uci set "zwrt_fancontrol.main.${new_k}=${val}"
+		fi
+	done
+
+	tl=$(uci -q get airpi-fan.settings.temp_low 2>/dev/null || true)
+	tm=$(uci -q get airpi-fan.settings.temp_mid 2>/dev/null || true)
+	th=$(uci -q get airpi-fan.settings.temp_high 2>/dev/null || true)
+	di=$(uci -q get airpi-fan.settings.duty_idle 2>/dev/null || true)
+	dl=$(uci -q get airpi-fan.settings.duty_low 2>/dev/null || true)
+	dm=$(uci -q get airpi-fan.settings.duty_mid 2>/dev/null || true)
+	dh=$(uci -q get airpi-fan.settings.duty_high 2>/dev/null || true)
+
+	if is_uint "$tl" && is_uint "$tm" && is_uint "$th" && \
+	   is_uint "$di" && is_uint "$dl" && is_uint "$dm" && is_uint "$dh" && \
+	   [ "$tl" -lt "$tm" ] && [ "$tm" -lt "$th" ] && \
+	   [ "$di" -le "$dl" ] && [ "$dl" -le "$dm" ] && [ "$dm" -le "$dh" ] && \
+	   [ "$dh" -le 255 ]; then
+		t0=$(( tl - 15 ))
+		[ "$t0" -lt 20 ] && t0=$(( tl > 1 ? tl - 1 : 0 ))
+		uci set "zwrt_fancontrol.main.curve_points=${t0}:${di} ${tl}:${dl} ${tm}:${dm} ${th}:${dh}"
+		uci set "zwrt_fancontrol.main.temp_low=${tl}"
+		uci set "zwrt_fancontrol.main.temp_mid=${tm}"
+		uci set "zwrt_fancontrol.main.temp_high=${th}"
+		uci set "zwrt_fancontrol.main.duty_idle=${di}"
+		uci set "zwrt_fancontrol.main.duty_low=${dl}"
+		uci set "zwrt_fancontrol.main.duty_mid=${dm}"
+		uci set "zwrt_fancontrol.main.duty_high=${dh}"
+	fi
+
+	# Respect legacy /etc/fanvall manual mode if user had explicitly set one
+	if [ -r /etc/fanvall ]; then
+		fv=$(tr -d ' \t\r\n' < /etc/fanvall 2>/dev/null || true)
+		case "$fv" in
+			0) uci set zwrt_fancontrol.main.mode='manual'; uci set zwrt_fancontrol.main.manual_duty='0' ;;
+			1) uci set zwrt_fancontrol.main.mode='manual'; uci set zwrt_fancontrol.main.manual_duty='128' ;;
+			2) uci set zwrt_fancontrol.main.mode='manual'; uci set zwrt_fancontrol.main.manual_duty='192' ;;
+			3) uci set zwrt_fancontrol.main.mode='manual'; uci set zwrt_fancontrol.main.manual_duty='255' ;;
+			999)
+				if [ -r /usr/bin/fanspeed.conf ]; then
+					md=$(tr -d ' \t\r\n' < /usr/bin/fanspeed.conf 2>/dev/null || true)
+					if is_uint "$md" && [ "$md" -le 255 ]; then
+						uci set zwrt_fancontrol.main.mode='manual'
+						uci set "zwrt_fancontrol.main.manual_duty=${md}"
+					fi
+				fi
+				;;
+		esac
+	fi
+
+	uci set zwrt_fancontrol.main.migrated='1'
+	uci commit zwrt_fancontrol
+	logger -t zwrt-fancontrol "migrated legacy /etc/config/airpi-fan settings to /etc/config/zwrt_fancontrol"
+fi
+
+if [ -x /etc/init.d/zwrt-fancontrol ]; then
+	/etc/init.d/zwrt-fancontrol enable >/dev/null 2>&1 || true
+fi
+
+exit 0

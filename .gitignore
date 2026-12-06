@@ -1,0 +1,13 @@
+*.pyc
+__pycache__/
+.DS_Store
+*.swp
+*.swo
+.pytest_cache/
+*.ipk
+*.apk
+*.ko
+*.o
+*.mod*
+modules.order
+Module.symvers

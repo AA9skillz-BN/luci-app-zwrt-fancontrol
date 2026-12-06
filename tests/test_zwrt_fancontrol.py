@@ -1,0 +1,399 @@
+"""Regression test suite for AA9skillz-BN/luci-app-zwrt-fancontrol (dual-package repo)."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+PKG = REPO / "luci-app-zwrt-fancontrol"
+KMOD = REPO / "airpi-gpio-fan"
+NODE = shutil.which("node")
+UCODE = os.environ.get("UCODE_TEST_BIN") or shutil.which("ucode")
+UCODE_LIB_DIR = os.environ.get("UCODE_LIB_DIR")
+
+
+def write_lf(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+    return path
+
+
+class PackageContractTests(unittest.TestCase):
+    def test_shell_scripts_pass_sh_n(self):
+        scripts = [
+            PKG / "root/etc/init.d/zwrt-fancontrol",
+            PKG / "root/etc/uci-defaults/99-zwrt-fancontrol",
+            PKG / "root/usr/bin/airpi-fanctl",
+        ]
+        for path in scripts:
+            with self.subTest(script=path.name):
+                res = subprocess.run(["sh", "-n", str(path)], text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_manifests_and_dual_package_makefiles(self):
+        menu = json.loads((PKG / "root/usr/share/luci/menu.d/luci-app-zwrt-fancontrol.json").read_text(encoding="utf-8"))
+        self.assertIn("admin/status/zwrt-fancontrol", menu)
+        self.assertEqual(menu["admin/status/zwrt-fancontrol"]["action"]["path"], "zwrt-fancontrol/overview")
+
+        acl = json.loads((PKG / "root/usr/share/rpcd/acl.d/luci-app-zwrt-fancontrol.json").read_text(encoding="utf-8"))
+        entry = acl["luci-app-zwrt-fancontrol"]
+        for m in ("status", "history", "logs", "export_config"):
+            self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_fancontrol"])
+        for m in ("set_mode", "set_config", "apply_preset", "selftest", "service_action", "import_config", "reset_defaults", "clear_logs"):
+            self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_fancontrol"])
+        self.assertIn("zwrt_fancontrol", entry["write"]["uci"])
+
+        # Main package is universal (PKGARCH:=all) and does NOT hard-depend on kmod-airpi-gpio-fan
+        mk = (PKG / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("PKG_NAME:=luci-app-zwrt-fancontrol", mk)
+        self.assertIn("PKGARCH:=all", mk)
+        depends_lines = [ln for ln in mk.splitlines() if "DEPENDS:=" in ln]
+        self.assertTrue(depends_lines)
+        for ln in depends_lines:
+            self.assertNotIn("kmod-airpi-gpio-fan", ln)
+            self.assertNotIn("mediatek", ln)
+        for needle in (
+            "/usr/share/ucode/zwrt_fan",
+            "core.uc",
+            "zwrt-fand",
+            "zwrt-fanctl",
+            "airpi-fanctl",
+            "overview.js",
+            "overview.css",
+            "zwrt-fancontrol.uc",
+            "99-zwrt-fancontrol",
+        ):
+            self.assertIn(needle, mk)
+
+        # Companion kernel module is strictly optional and scoped to mediatek_filogic
+        kmod_mk = (KMOD / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("PKG_NAME:=airpi-gpio-fan", kmod_mk)
+        self.assertIn("DEPENDS:=@TARGET_mediatek_filogic", kmod_mk)
+        self.assertTrue((KMOD / "src/airpi-gpio-fan.c").is_file())
+        self.assertTrue((KMOD / "src/Makefile").is_file())
+
+    def test_default_uci_preserves_ap3000m_tuned_baseline(self):
+        cfg = (PKG / "root/etc/config/zwrt_fancontrol").read_text(encoding="utf-8")
+        for needle in (
+            "option curve_mode 'linear'",
+            "option preset 'balanced'",
+            "option curve_points '35:64 50:128 68:192 85:255'",
+            "option temp_mid '68'",
+            "option hysteresis '4'",
+            "option min_hold '60'",
+            "option stop_duty '64'",
+            "option temp_crit '95'",
+            "option log_level '1'",
+        ):
+            self.assertIn(needle, cfg)
+
+    def test_frontend_css_and_js_behavioral_suite(self):
+        js_path = PKG / "htdocs/luci-static/resources/view/zwrt-fancontrol/overview.js"
+        css_path = PKG / "htdocs/luci-static/resources/view/zwrt-fancontrol/overview.css"
+        css_text = css_path.read_text(encoding="utf-8")
+        self.assertNotIn("backdrop-filter", css_text)
+        self.assertNotIn("#333", css_text)
+        self.assertNotIn("#e6e6e6", css_text)
+        self.assertIn(".zfan-page", css_text)
+        self.assertIn("--zf-bg", css_text)
+
+        if NODE:
+            syn = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+            beh = subprocess.run(
+                [NODE, str(REPO / "tests/fancontrol-ui-test.js"), str(js_path)],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(beh.returncode, 0, beh.stdout + beh.stderr)
+            self.assertIn("passed", beh.stdout)
+
+    def test_uci_defaults_migrates_legacy_airpi_fan_idempotently(self):
+        script_src = (PKG / "root/etc/uci-defaults/99-zwrt-fancontrol").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched = (
+                script_src.replace("/etc/config/zwrt_fancontrol", "$TASK_TMP/new_cfg")
+                .replace("/etc/config/airpi-fan", "$TASK_TMP/old_cfg")
+                .replace("/etc/init.d/airpi-fancontrol", "$TASK_TMP/old_init")
+                .replace("/etc/init.d/zwrt-fancontrol", "$TASK_TMP/new_init")
+                .replace("/etc/fanvall", "$TASK_TMP/fanvall")
+                .replace("/usr/bin/fanspeed.conf", "$TASK_TMP/fanspeed.conf")
+            )
+            (root / "old_cfg").write_text("config fan 'settings'\n", encoding="utf-8")
+            (root / "new_cfg").write_text("config fan 'main'\n", encoding="utf-8")
+            (root / "fanvall").write_text("2\n", encoding="utf-8")
+            for init_name in ("old_init", "new_init"):
+                p = write_lf(root / init_name, f"#!/bin/sh\necho {init_name}:$* >> \"$TASK_TMP/init.log\"\n")
+                p.chmod(0o755)
+            harness = '''
+uci() {
+    printf '%s\\n' "$*" >> "$TASK_TMP/uci.log"
+    if [ "$1" = "-q" ]; then shift; fi
+    case "$1:$2" in
+        get:zwrt_fancontrol.main.migrated) [ -f "$TASK_TMP/migrated" ] && echo 1 || return 1 ;;
+        get:airpi-fan.settings.fan_driver) echo "pwm" ;;
+        get:airpi-fan.settings.temp_low) echo "48" ;;
+        get:airpi-fan.settings.temp_mid) echo "66" ;;
+        get:airpi-fan.settings.temp_high) echo "84" ;;
+        get:airpi-fan.settings.duty_idle) echo "60" ;;
+        get:airpi-fan.settings.duty_low) echo "120" ;;
+        get:airpi-fan.settings.duty_mid) echo "188" ;;
+        get:airpi-fan.settings.duty_high) echo "255" ;;
+        get:airpi-fan.settings.hysteresis) echo "5" ;;
+        get:airpi-fan.settings.min_hold) echo "70" ;;
+        get:airpi-fan.settings.stop_duty) echo "72" ;;
+        set:zwrt_fancontrol.main.migrated=1) touch "$TASK_TMP/migrated" ;;
+        *) return 0 ;;
+    esac
+}
+logger() { :; }
+''' + patched.replace("#!/bin/sh\n", "", 1)
+            sh_path = write_lf(root / "run.sh", harness)
+            env = os.environ.copy()
+            env["TASK_TMP"] = root.as_posix()
+            res = subprocess.run(["sh", str(sh_path)], text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            uci_log = (root / "uci.log").read_text(encoding="utf-8")
+            self.assertIn("set zwrt_fancontrol.main.driver=hwmon", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.curve_points=33:60 48:120 66:188 84:255", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.hysteresis=5", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.min_hold=70", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.stop_duty=72", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.mode=manual", uci_log)
+            self.assertIn("set zwrt_fancontrol.main.manual_duty=192", uci_log)
+            init_log = (root / "init.log").read_text(encoding="utf-8")
+            self.assertIn("old_init:stop", init_log)
+            self.assertIn("old_init:disable", init_log)
+            self.assertIn("new_init:enable", init_log)
+
+
+@unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
+class UcodeEngineTests(unittest.TestCase):
+    def run_ucode(self, script_body: str, env_extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Strip `import { cursor } from 'uci';` so tests run cleanly without libuci
+            core_src = (PKG / "root/usr/share/ucode/zwrt_fan/core.uc").read_text(encoding="utf-8")
+            core_src = re.sub(r"^import \{ cursor \} from 'uci';$", "", core_src, flags=re.M)
+            write_lf(root / "lib/zwrt_fan/core.uc", core_src)
+
+            rpc_src = (PKG / "root/usr/share/rpcd/ucode/zwrt-fancontrol.uc").read_text(encoding="utf-8")
+            write_lf(root / "rpc.uc", rpc_src)
+
+            runner = write_lf(root / "test.uc", script_body.replace("__TMP__", root.as_posix()))
+            cmd = [UCODE, "-L", f"{root / 'lib'}/*.uc"]
+            if UCODE_LIB_DIR:
+                cmd += ["-L", f"{UCODE_LIB_DIR}/*.so"]
+            cmd.append(str(runner))
+            env = os.environ.copy()
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.run(cmd, text=True, capture_output=True, env=env)
+
+    def test_universal_hardware_probing_sensors_and_control_algorithms(self):
+        with tempfile.TemporaryDirectory() as sys_tmp, tempfile.TemporaryDirectory() as run_tmp:
+            sys_root = Path(sys_tmp)
+            # Fixture 1: AP3000M 8GB (hwmon pwmfan, broken 0°C cpu_thermal + thermal_zone0 duplicate, mt7915 65°C, mdio 39°C, mock modem 44°C)
+            write_lf(sys_root / "tmp/sysinfo/board_name", "airpi,ap3000m\n")
+            write_lf(sys_root / "tmp/sysinfo/model", "AirPi AP3000M\n")
+            write_lf(sys_root / "sys/block/mmcblk0/size", "15269888\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/name", "mdio_bus:01\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/temp1_input", "39000\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon1/name", "cpu_thermal\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon1/temp1_input", "0\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon2/name", "pwmfan\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon2/pwm1", "128\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon2/pwm1_enable", "2\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon3/name", "mt7915_phy0\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon3/temp1_input", "63000\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon4/name", "mt7915_phy1\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon4/temp1_input", "68000\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone0/type", "cpu-thermal\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone0/temp", "0\n")
+            write_lf(sys_root / "sys/class/thermal/cooling_device0/type", "pwm-fan\n")
+            write_lf(sys_root / "sys/class/thermal/cooling_device0/max_state", "3\n")
+            write_lf(sys_root / "sys/class/thermal/cooling_device0/cur_state", "1\n")
+            write_lf(sys_root / "tmp/zwrt-fan-mock-modem-temp", "44.5\n")
+
+            # Also add an x86-style hwmon tach & pwmchip in second sub-check inside the script
+            script = r'''
+import * as core from 'zwrt_fan.core';
+
+let cfg = core.default_config();
+let binfo = core.board_info();
+assert(binfo.is_ap3000m == true && binfo.is_ap3000m_16g == false);
+
+// 1. Adapter auto-selection prefers hwmon pwmfan on 8GB AP3000M, writes pwm1_enable=1
+let adapters = core.detect_adapters();
+assert(length(adapters) >= 2);
+let active = core.select_adapter(cfg, adapters, binfo);
+assert(active.type == 'hwmon' && active.path == '/sys/class/hwmon/hwmon2/pwm1');
+
+let wr = core.write_adapter_duty(active, 192);
+assert(wr.ok == true && wr.actual_duty == 192 && wr.readback_ok == true && wr.rpm == null);
+let rb = core.read_adapter_state(active);
+assert(rb.duty == 192 && rb.pwm_enable == 1 && rb.rpm == null);
+
+// 2. Sensor discovery deduplicates thermal_zone0 cpu-thermal, filters 0°C cpu_thermal, includes modem 44.5°C
+let sum = core.discover_and_read_sensors(cfg, {}, 1000);
+assert(sum.total_count == 5, 'expected 5 sensors (mdio, cpu_thermal, phy0, phy1, modem), got ' + sum.total_count);
+assert(sum.peak_temp == 68.0 && sum.dominant_id == 'hwmon:mt7915_phy1:temp1');
+let cpu_s = null;
+for (let s in sum.sensors) {
+	if (s.id == 'hwmon:cpu_thermal:temp1') cpu_s = s;
+}
+assert(cpu_s != null && cpu_s.temp_c == 0.0 && cpu_s.valid == false && cpu_s.active == false);
+
+// 3. Smooth linear curve interpolation + cooling hysteresis + min_hold + kickstart
+let ctrl = { last_duty: null, last_written_duty: 0, last_change_ts: 0, band_idx: null, fail_streak: 0, crit_latched: false };
+assert(core.eval_linear_raw(59, cfg.curve_points) == 160);
+let d1 = core.compute_control(cfg, { peak_temp: 50.0 }, ctrl, 1000);
+assert(d1.target_duty == 128 && d1.need_kickstart == true);
+ctrl.last_written_duty = 128;
+
+// Temperature rises to 68°C -> immediate step up to 192
+let d2 = core.compute_control(cfg, { peak_temp: 68.0 }, ctrl, 1005);
+assert(d2.target_duty == 192);
+ctrl.last_written_duty = 192;
+
+// Temperature dips slightly to 66°C (within hysteresis 4°C) -> holds 192!
+let d3 = core.compute_control(cfg, { peak_temp: 66.0 }, ctrl, 1015);
+assert(d3.target_duty == 192);
+
+// Temperature drops to 60°C (> hysteresis 4°C) but min_hold 60s not elapsed -> holds 192 with hold_remaining > 0
+let d4 = core.compute_control(cfg, { peak_temp: 60.0 }, ctrl, 1030);
+assert(d4.target_duty == 192 && d4.hold_remaining == 35);
+
+// After min_hold elapsed -> smoothly steps down
+let d5 = core.compute_control(cfg, { peak_temp: 60.0 }, ctrl, 1070);
+assert(d5.target_duty == 164 && d5.hold_remaining == 0);
+
+// 4. Stepped curve mode hysteresis & min_hold
+cfg.curve_mode = 'stepped';
+let sctrl = { last_duty: null, last_written_duty: 64, last_change_ts: 0, band_idx: null, fail_streak: 0, crit_latched: false };
+let s1 = core.compute_control(cfg, { peak_temp: 68.0 }, sctrl, 2000);
+assert(s1.target_duty == 192 && s1.band_idx == 2);
+let s2 = core.compute_control(cfg, { peak_temp: 65.0 }, sctrl, 2010);
+assert(s2.target_duty == 192 && s2.band_idx == 2); // 65 > 68-4=64
+let s3 = core.compute_control(cfg, { peak_temp: 63.0 }, sctrl, 2070);
+assert(s3.target_duty == 128 && s3.band_idx == 1);
+
+// 5. Critical guard overrides manual 0% stop!
+cfg.mode = 'manual';
+cfg.manual_duty = 0;
+let c1 = core.compute_control(cfg, { peak_temp: 96.0 }, sctrl, 3000);
+assert(c1.target_duty == 255 && c1.crit_active == true);
+// Latches until cooled below 95 - 4 = 91°C
+let c2 = core.compute_control(cfg, { peak_temp: 92.0 }, sctrl, 3010);
+assert(c2.target_duty == 255 && c2.crit_active == true);
+let c3 = core.compute_control(cfg, { peak_temp: 90.0 }, sctrl, 3020);
+assert(c3.target_duty == 0 && c3.crit_active == false);
+
+// 6. Sensor failure failsafe after fail_count misses
+cfg.mode = 'auto';
+let fctrl = { last_duty: 128, last_written_duty: 128, last_change_ts: 0, band_idx: 1, fail_streak: 0, crit_latched: false };
+assert(core.compute_control(cfg, { peak_temp: null }, fctrl, 4000).fail_safe_active == false);
+assert(core.compute_control(cfg, { peak_temp: null }, fctrl, 4005).fail_safe_active == false);
+let f3 = core.compute_control(cfg, { peak_temp: null }, fctrl, 4010);
+assert(f3.fail_safe_active == true && f3.target_duty == 255);
+
+// 7. Config patch validation rejects invalid curves & out-of-range fields
+let bad1 = core.validate_config_patch({ curve_points: [{t:60,d:128},{t:50,d:192}] }, core.default_config());
+assert(bad1.ok == false);
+let bad2 = core.validate_config_patch({ temp_crit: 70, curve_points: [{t:35,d:64},{t:85,d:255}] }, core.default_config());
+assert(bad2.ok == false);
+let good = core.validate_config_patch({ curve_mode: 'linear', hysteresis: 4, min_hold: 60 }, core.default_config());
+assert(good.ok == true);
+
+// 8. History ring buffer
+core.append_history(1000, 65.0, 128, null, true);
+core.append_history(1015, 68.0, 192, null, false);
+let hist = core.read_history();
+assert(length(hist) == 2 && hist[1][1] == 680 && hist[1][2] == 192);
+
+print('ucode core engine verified\n');
+'''
+            res = self.run_ucode(script, env_extra={
+                "ZWRT_FAN_SYS_ROOT": sys_root.as_posix(),
+                "ZWRT_FAN_RUN_DIR": run_tmp,
+            })
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("ucode core engine verified", res.stdout)
+
+    def test_ap3000m_16g_softpwm_and_x86_tach_and_pwmchip_adapters(self):
+        with tempfile.TemporaryDirectory() as sys_tmp, tempfile.TemporaryDirectory() as run_tmp:
+            sys_root = Path(sys_tmp)
+            # AP3000M 16GB prefers /sys/kernel/duty_cycle even when hwmon pwmfan exists, and emits dual-driver warning
+            write_lf(sys_root / "tmp/sysinfo/board_name", "airpi,ap3000m\n")
+            write_lf(sys_root / "sys/block/mmcblk0/size", "30535680\n")
+            write_lf(sys_root / "sys/kernel/duty_cycle", "64\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/name", "nct6775\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/pwm1", "100\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/fan1_input", "1420\n")
+            write_lf(sys_root / "sys/class/pwm/pwmchip0/pwm0/period", "50000\n")
+            write_lf(sys_root / "sys/class/pwm/pwmchip0/pwm0/duty_cycle", "25000\n")
+            write_lf(sys_root / "sys/class/pwm/pwmchip0/pwm0/enable", "0\n")
+
+            script = r'''
+import * as core from 'zwrt_fan.core';
+
+let cfg = core.default_config();
+let binfo = core.board_info();
+assert(binfo.is_ap3000m_16g == true);
+let adapters = core.detect_adapters();
+let active = core.select_adapter(cfg, adapters, binfo);
+assert(active.type == 'softpwm' && active.path == '/sys/kernel/duty_cycle');
+
+let warns = core.detect_driver_warnings(adapters, active);
+assert(length(warns) >= 1); // dual-driver conflict warning
+
+// Explicit hwmon with real RPM tach
+cfg.driver = 'hwmon';
+let hw = core.select_adapter(cfg, adapters, binfo);
+assert(hw.type == 'hwmon' && hw.rpm_path == '/sys/class/hwmon/hwmon0/fan1_input');
+let hst = core.read_adapter_state(hw);
+assert(hst.rpm == 1420 && hst.duty == 100);
+
+// Explicit pwmchip period-scaled write/readback
+cfg.driver = 'pwmchip';
+let pc = core.select_adapter(cfg, adapters, binfo);
+assert(pc.type == 'pwmchip' && pc.max_raw == 50000);
+let pwr = core.write_adapter_duty(pc, 128);
+assert(pwr.ok == true && pwr.readback_ok == true && pwr.actual_duty == 128);
+
+print('multi-backend adapters verified\n');
+'''
+            res = self.run_ucode(script, env_extra={
+                "ZWRT_FAN_SYS_ROOT": sys_root.as_posix(),
+                "ZWRT_FAN_RUN_DIR": run_tmp,
+            })
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("multi-backend adapters verified", res.stdout)
+
+    def test_ucode_scripts_syntax_and_rpc_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            core_src = (PKG / "root/usr/share/ucode/zwrt_fan/core.uc").read_text(encoding="utf-8")
+            core_src = re.sub(r"^import \{ cursor \} from 'uci';$", "", core_src, flags=re.M)
+            write_lf(root / "lib/zwrt_fan/core.uc", core_src)
+
+            for script_rel in (
+                "root/usr/bin/zwrt-fand",
+                "root/usr/bin/zwrt-fanctl",
+                "root/usr/share/rpcd/ucode/zwrt-fancontrol.uc",
+            ):
+                cmd = [UCODE, "-c", "-L", f"{root / 'lib'}/*.uc"]
+                if UCODE_LIB_DIR:
+                    cmd += ["-L", f"{UCODE_LIB_DIR}/*.so"]
+                cmd += ["-o", "/dev/null", str(PKG / script_rel)]
+                res = subprocess.run(cmd, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, f"{script_rel}: {res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,13 @@
+{
+	"admin/status/zwrt-fancontrol": {
+		"title": "风扇温控",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fancontrol/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-fancontrol" ]
+		}
+	}
+}

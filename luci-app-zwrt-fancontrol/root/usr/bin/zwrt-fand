@@ -1,0 +1,211 @@
+#!/usr/bin/ucode
+'use strict';
+// SPDX-License-Identifier: MIT
+// ZWRT Universal Fan Control Daemon (zwrt-fand)
+//
+// Single-writer thermal & PWM control loop with:
+//   - Sub-second hot-reload wakeup via cmd.seq / SIGUSR1
+//   - Cooling-first SIGTERM/SIGINT exit holding stop_duty
+//   - Kickstart anti-stall pulse on 0 -> low duty startup
+//   - 5-second physical self-test support
+//   - Atomic /tmp/zwrt-fan/{state,history}.json (zero flash wear)
+
+import { readlink } from 'fs';
+import * as core from 'zwrt_fan.core';
+
+function current_pid() {
+	let self = readlink('/proc/self');
+	return core.parse_int(self, 1);
+}
+
+let running = true;
+let wake_flag = false;
+
+try {
+	signal('SIGTERM', function() { running = false; });
+	signal('SIGINT', function() { running = false; });
+	signal('SIGUSR1', function() { wake_flag = true; });
+	signal('SIGHUP', function() { wake_flag = true; });
+} catch (e) {}
+
+core.ensure_run_dir();
+
+let pid = current_pid();
+let started_ts = time();
+let last_seq = core.read_cmd_seq();
+let last_poll_ts = 0;
+let last_cfg_signature = '';
+let modem_cache = {};
+let ctrl = {
+	last_duty: null,
+	last_written_duty: null,
+	last_change_ts: 0,
+	band_idx: null,
+	fail_streak: 0,
+	crit_latched: false,
+	selftest_until: 0,
+	selftest_duty: 255
+};
+
+let init_cfg = core.load_config();
+core.log_event(init_cfg, 2, sprintf('zwrt-fand v%s 启动 (pid=%d, driver=%s, curve=%s)',
+	core.VERSION, pid, init_cfg.driver, init_cfg.curve_mode));
+
+while (running) {
+	let now = time();
+	let seq = core.read_cmd_seq();
+	let seq_changed = (seq != last_seq);
+	let forced = wake_flag || seq_changed;
+
+	if (seq_changed)
+		last_seq = seq;
+	wake_flag = false;
+
+	// Check active or newly requested self-test
+	let st_req = core.read_selftest_req();
+	if (st_req && st_req.until) {
+		if (now < st_req.until) {
+			if (ctrl.selftest_until != st_req.until) {
+				ctrl.selftest_until = st_req.until;
+				ctrl.selftest_duty = st_req.duty ?? 255;
+				forced = true;
+			}
+		} else {
+			if (ctrl.selftest_until > 0) {
+				ctrl.selftest_until = 0;
+				forced = true;
+			}
+			core.clear_selftest_req();
+		}
+	}
+
+	let cfg = core.load_config();
+	let sig = sprintf('%s|%d|%s|%s|%d|%d',
+		cfg.mode, cfg.manual_duty, cfg.curve_mode,
+		core.format_curve_points(cfg.curve_points), cfg.hysteresis, cfg.min_hold);
+
+	if (sig != last_cfg_signature) {
+		if (length(last_cfg_signature) > 0) {
+			// User updated mode/curve -> apply immediately without waiting on old hold timer
+			ctrl.last_change_ts = 0;
+			ctrl.band_idx = null;
+			forced = true;
+			core.log_event(cfg, 2, sprintf('检测到配置变更，热生效 (mode=%s, curve=%s)', cfg.mode, cfg.curve_mode));
+		}
+		last_cfg_signature = sig;
+	}
+
+	let interval = cfg.poll_interval || 5;
+	let in_selftest = ctrl.selftest_until > now;
+
+	if (forced || in_selftest || (now - last_poll_ts) >= interval) {
+		last_poll_ts = now;
+
+		let binfo = core.board_info();
+		let adapters = core.detect_adapters();
+		let adapter = core.select_adapter(cfg, adapters, binfo);
+		let sensors = core.discover_and_read_sensors(cfg, modem_cache, now);
+
+		// Sync initial written duty from hardware on first pass
+		let hw_before = core.read_adapter_state(adapter);
+		if (ctrl.last_written_duty == null && hw_before.duty != null)
+			ctrl.last_written_duty = hw_before.duty;
+
+		let decision = core.compute_control(cfg, sensors, ctrl, now);
+		let kickstart_active = false;
+		let write_res = { ok: true, actual_duty: hw_before.duty, rpm: hw_before.rpm, readback_ok: true };
+
+		if (adapter && adapter.writable) {
+			if (decision.need_kickstart) {
+				kickstart_active = true;
+				core.log_event(cfg, 2, sprintf('触发启动防停转脉冲：PWM %d 持续 %ds -> 目标 %d',
+					cfg.kickstart_duty, cfg.kickstart_sec, decision.target_duty));
+				core.write_adapter_duty(adapter, cfg.kickstart_duty);
+				core.write_state({
+					pid: pid,
+					ts: now,
+					started_ts: started_ts,
+					adapter_id: adapter.id,
+					target_duty: decision.target_duty,
+					actual_duty: cfg.kickstart_duty,
+					rpm: hw_before.rpm,
+					readback_ok: true,
+					mode_effective: decision.mode_effective,
+					reason: sprintf('启动防停转脉冲中 (%d%% -> %d%%)',
+						core.duty_to_pct(cfg.kickstart_duty), core.duty_to_pct(decision.target_duty)),
+					crit_active: decision.crit_active,
+					fail_safe_active: decision.fail_safe_active,
+					kickstart_active: true,
+					hold_remaining: decision.hold_remaining,
+					peak_temp: sensors.peak_temp,
+					dominant_id: sensors.dominant_id,
+					dominant_name: sensors.dominant_name,
+					valid_count: sensors.valid_count,
+					active_count: sensors.active_count,
+					sensors: sensors.sensors
+				});
+				let ks_ms = (cfg.kickstart_sec || 2) * 1000;
+				let slept = 0;
+				while (running && slept < ks_ms) {
+					sleep(250);
+					slept += 250;
+				}
+				kickstart_active = false;
+			}
+
+			if (running) {
+				write_res = core.write_adapter_duty(adapter, decision.target_duty);
+				if (!write_res.ok) {
+					core.log_event(cfg, 1, write_res.error || '风扇写入失败');
+				} else {
+					if (ctrl.last_written_duty != decision.target_duty) {
+						core.log_event(cfg, 2, sprintf('调速 PWM %s -> %d (%d%%) [%s]',
+							ctrl.last_written_duty == null ? 'init' : ('' + ctrl.last_written_duty),
+							decision.target_duty, core.duty_to_pct(decision.target_duty), decision.reason));
+					}
+					ctrl.last_written_duty = decision.target_duty;
+				}
+			}
+		}
+
+		let cur_duty = write_res.actual_duty != null ? write_res.actual_duty : decision.target_duty;
+		let cur_rpm = write_res.rpm != null ? write_res.rpm : hw_before.rpm;
+		let state_ts = time();
+
+		core.write_state({
+			pid: pid,
+			ts: state_ts,
+			started_ts: started_ts,
+			adapter_id: adapter ? adapter.id : null,
+			target_duty: decision.target_duty,
+			actual_duty: cur_duty,
+			rpm: cur_rpm,
+			readback_ok: write_res.readback_ok,
+			mode_effective: decision.mode_effective,
+			reason: decision.reason,
+			crit_active: decision.crit_active,
+			fail_safe_active: decision.fail_safe_active,
+			kickstart_active: kickstart_active,
+			hold_remaining: decision.hold_remaining,
+			peak_temp: sensors.peak_temp,
+			dominant_id: sensors.dominant_id,
+			dominant_name: sensors.dominant_name,
+			valid_count: sensors.valid_count,
+			active_count: sensors.active_count,
+			sensors: sensors.sensors
+		});
+
+		core.append_history(state_ts, sensors.peak_temp, cur_duty, cur_rpm, seq_changed);
+	}
+
+	if (running)
+		sleep(500);
+}
+
+// Cooling-first shutdown: hold stop_duty instead of leaving fan stopped
+let exit_cfg = core.load_config();
+let exit_adapters = core.detect_adapters();
+let exit_adapter = core.select_adapter(exit_cfg, exit_adapters, core.board_info());
+if (exit_adapter && exit_adapter.writable)
+	core.write_adapter_duty(exit_adapter, exit_cfg.stop_duty);
+core.log_event(exit_cfg, 2, sprintf('zwrt-fand 安全退出，保持保底占空比 PWM %d', exit_cfg.stop_duty));

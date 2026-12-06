@@ -1,0 +1,206 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+# ZWRT Universal Fan Control procd init script (cooling-first)
+#
+# - Works across all OpenWrt/ZWRT targets (hwmon PWM, thermal cooling_device,
+#   sysfs pwmchip, and optional AP3000M 16GB GPIO soft-PWM via kmod-airpi-gpio-fan).
+# - stop_service() always holds the fan at stop_duty (default 64) instead of 0.
+# - reload_service() triggers hot-reload via cmd.seq without dropping fan drive.
+# - Unlimited respawn retries so a transient crash never strands thermal control.
+
+USE_PROCD=1
+START=99
+STOP=10
+
+PROGRAM="zwrt-fancontrol"
+CONFIG_NAME="zwrt_fancontrol"
+DAEMON="/usr/bin/zwrt-fand"
+RUN_DIR="/tmp/zwrt-fan"
+DUTY_PATH="/sys/kernel/duty_cycle"
+BOARD_FILE="/tmp/sysinfo/board_name"
+EMMC_FILE="/sys/block/mmcblk0/size"
+EMMC_THRESHOLD=25000000
+DEFAULT_STOP_DUTY=64
+
+log_msg() {
+	logger -t "$PROGRAM" "$1"
+}
+
+get_stop_duty() {
+	local duty="$DEFAULT_STOP_DUTY"
+	config_get duty main stop_duty "$DEFAULT_STOP_DUTY"
+	case "$duty" in
+		''|*[!0-9]*) duty="$DEFAULT_STOP_DUTY" ;;
+	esac
+	[ "$duty" -gt 255 ] && duty=255
+	printf '%s' "$duty"
+}
+
+is_ap3000m_16g() {
+	local board="" sectors=""
+	[ -r "$BOARD_FILE" ] && board=$(cat "$BOARD_FILE" 2>/dev/null)
+	[ "$board" = "airpi,ap3000m" ] || return 1
+	[ -r "$EMMC_FILE" ] || return 1
+	sectors=$(cat "$EMMC_FILE" 2>/dev/null)
+	case "$sectors" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$sectors" -gt "$EMMC_THRESHOLD" ] 2>/dev/null
+}
+
+find_hwmon_pwm() {
+	local pwm name fallback=""
+	for pwm in /sys/class/hwmon/hwmon*/pwm[1-9]; do
+		[ -w "$pwm" ] || continue
+		name=$(cat "${pwm%/*}/name" 2>/dev/null)
+		case "$name" in
+			pwmfan|pwm-fan) printf '%s' "$pwm"; return 0 ;;
+			*) [ -z "$fallback" ] && fallback="$pwm" ;;
+		esac
+	done
+	[ -n "$fallback" ] && { printf '%s' "$fallback"; return 0; }
+	return 1
+}
+
+report_kmod_failure() {
+	local kern
+	kern=$(dmesg 2>/dev/null | tail -n 25)
+	case "$kern" in
+		*".gnu.linkonce.this_module"*)
+			log_msg "airpi-gpio-fan module rejected: kernel struct module layout mismatch; install kmod built with this firmware"
+			;;
+		*)
+			log_msg "airpi-gpio-fan load failed: $(printf '%s' "$kern" | tail -n 2 | tr '\n' ' ')"
+			;;
+	esac
+}
+
+load_softpwm_driver() {
+	local gpio freq duty
+	config_get gpio main fan_gpio "540"
+	config_get freq main fan_freq "15000"
+	duty=$(get_stop_duty)
+
+	case "$gpio" in ''|*[!0-9]*) gpio=540 ;; esac
+	case "$freq" in ''|*[!0-9]*) freq=15000 ;; esac
+	[ "$freq" -lt 256 ] && freq=256
+
+	rmmod airpi_gpio_fan 2>/dev/null || true
+
+	if ! insmod airpi-gpio-fan fangpio="$gpio" cycle=255 period="$freq" fanen=1 2>/dev/null; then
+		if ! modprobe airpi_gpio_fan fangpio="$gpio" cycle=255 period="$freq" fanen=1 2>/dev/null; then
+			report_kmod_failure
+			return 1
+		fi
+	fi
+
+	log_msg "soft-PWM driver loaded (GPIO=$gpio, period=${freq}us)"
+	sleep 1
+	[ -w "$DUTY_PATH" ] && printf '%s\n' "$duty" > "$DUTY_PATH" 2>/dev/null || true
+	return 0
+}
+
+apply_stop_duty_all() {
+	local duty="$1" pwm en_path cdev ctype max_st target_st
+	pwm=$(find_hwmon_pwm || true)
+	if [ -n "$pwm" ] && [ -w "$pwm" ]; then
+		en_path="${pwm}_enable"
+		if [ -w "$en_path" ] && [ "$(cat "$en_path" 2>/dev/null)" != "1" ]; then
+			printf '1\n' > "$en_path" 2>/dev/null || true
+		fi
+		printf '%s\n' "$duty" > "$pwm" 2>/dev/null || true
+	fi
+	if [ -w "$DUTY_PATH" ]; then
+		printf '%s\n' "$duty" > "$DUTY_PATH" 2>/dev/null || true
+	fi
+	if [ -z "$pwm" ] && [ ! -w "$DUTY_PATH" ]; then
+		for cdev in /sys/class/thermal/cooling_device*; do
+			[ -w "$cdev/cur_state" ] || continue
+			ctype=$(cat "$cdev/type" 2>/dev/null)
+			case "$ctype" in
+				*fan*|*Fan*)
+					max_st=$(cat "$cdev/max_state" 2>/dev/null)
+					case "$max_st" in
+						''|*[!0-9]*) continue ;;
+					esac
+					if [ "$max_st" -gt 0 ]; then
+						target_st=$(( (duty * max_st + 127) / 255 ))
+						[ "$target_st" -gt "$max_st" ] && target_st="$max_st"
+						printf '%s\n' "$target_st" > "$cdev/cur_state" 2>/dev/null || true
+					fi
+					break
+					;;
+			esac
+		done
+	fi
+}
+
+start_service() {
+	local enabled driver hwmon_pwm
+	mkdir -p "$RUN_DIR"
+
+	config_load "$CONFIG_NAME"
+	config_get enabled main enabled "1"
+	if [ "$enabled" = "0" ]; then
+		log_msg "disabled by UCI (zwrt_fancontrol.main.enabled=0)"
+		return 0
+	fi
+
+	config_get driver main driver "auto"
+
+	if [ "$driver" = "softpwm" ]; then
+		load_softpwm_driver || log_msg "softpwm driver unavailable; daemon will continue with fallback probe"
+	elif [ "$driver" = "auto" ]; then
+		if is_ap3000m_16g; then
+			if [ -w "$DUTY_PATH" ] || load_softpwm_driver; then
+				log_msg "auto-selected AP3000M 16GB soft-PWM driver"
+			fi
+		else
+			hwmon_pwm=$(find_hwmon_pwm || true)
+			if [ -n "$hwmon_pwm" ]; then
+				rmmod airpi_gpio_fan 2>/dev/null || true
+			fi
+		fi
+	elif [ "$driver" = "hwmon" ] || [ "$driver" = "cooling" ] || [ "$driver" = "pwmchip" ]; then
+		rmmod airpi_gpio_fan 2>/dev/null || true
+	fi
+
+	procd_open_instance
+	procd_set_param command "$DAEMON"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	log_msg "ZWRT fan control daemon started (procd)"
+}
+
+stop_service() {
+	local duty
+	config_load "$CONFIG_NAME"
+	duty=$(get_stop_duty)
+	apply_stop_duty_all "$duty"
+	log_msg "ZWRT fan control stopped; fan held at cooling-first duty=$duty"
+}
+
+reload_service() {
+	local enabled
+	mkdir -p "$RUN_DIR"
+	config_load "$CONFIG_NAME"
+	config_get enabled main enabled "1"
+	if [ "$enabled" = "0" ]; then
+		stop
+		return 0
+	fi
+	date +%s > "$RUN_DIR/cmd.seq" 2>/dev/null || printf '1\n' > "$RUN_DIR/cmd.seq"
+	if pgrep -f "$DAEMON" >/dev/null 2>&1; then
+		procd_send_signal "$PROGRAM" "" USR1 2>/dev/null || true
+		log_msg "signaled running daemon for hot reload"
+	else
+		start
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "$CONFIG_NAME"
+}

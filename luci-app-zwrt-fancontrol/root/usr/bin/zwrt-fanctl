@@ -1,0 +1,140 @@
+#!/usr/bin/ucode
+'use strict';
+// SPDX-License-Identifier: MIT
+// ZWRT Universal Fan Control CLI (zwrt-fanctl)
+
+import * as core from 'zwrt_fan.core';
+
+function usage() {
+	print(
+		'用法: zwrt-fanctl <命令> [参数]\n' +
+		'  status [--json]          查看实时风扇与多源温度状态\n' +
+		'  mode auto                切换为智能温控模式\n' +
+		'  mode manual <0..255>     切换为手动固定 PWM 占空比\n' +
+		'  preset <silent|balanced|performance>  应用内置温控预设\n' +
+		'  selftest [秒数]          执行短时满速硬件自检（默认 5 秒）\n' +
+		'  sensors                  列出探测到的全部温度传感器\n' +
+		'  adapters                 列出探测到的全部风扇硬件接口\n' +
+		'  logs [行数]              查看近期运行日志\n' +
+		'  reload                   通知守护进程立即热重载配置\n'
+	);
+}
+
+let cmd = ARGV[0] || 'status';
+
+if (cmd == 'status') {
+	let st = core.build_status();
+	if (ARGV[1] == '--json') {
+		print(sprintf('%.2J\n', st));
+		exit(0);
+	}
+	print(sprintf('ZWRT 风扇温控 v%s (%s)\n', st.version, st.board.model));
+	print(sprintf('守护进程: %s%s\n', st.daemon_running ? '运行中' : '未运行', st.daemon_pid ? sprintf(' (PID %d)', st.daemon_pid) : ''));
+	print(sprintf('当前转速: %s%% (PWM %s)%s\n',
+		st.fan.pct != null ? ('' + st.fan.pct) : '—',
+		st.fan.duty != null ? ('' + st.fan.duty) : '—',
+		st.fan.rpm != null ? sprintf(' · %d RPM', st.fan.rpm) : ''));
+	print(sprintf('工作模式: %s | %s\n', st.fan.mode_effective, st.fan.reason));
+	print(sprintf('最高热源: %s%s\n',
+		st.thermal.peak_temp != null ? sprintf('%.1f°C', st.thermal.peak_temp) : '无有效读数',
+		st.thermal.dominant_name ? (' (' + st.thermal.dominant_name + ')') : ''));
+	if (st.active_adapter)
+		print(sprintf('硬件接口: [%s] %s (%s)\n', st.active_adapter.type, st.active_adapter.name, st.active_adapter.path));
+	for (let w in st.warnings)
+		print('告警: ' + w + '\n');
+	exit(0);
+}
+
+if (cmd == 'mode') {
+	let target = ARGV[1];
+	let cfg = core.load_config();
+	if (target == 'auto') {
+		cfg.mode = 'auto';
+		core.save_config(cfg);
+		core.signal_daemon_wake();
+		print('已切换为智能温控模式\n');
+		exit(0);
+	}
+	if (target == 'manual') {
+		let duty = core.parse_int(ARGV[2], null);
+		if (duty == null || duty < 0 || duty > 255) {
+			warn('错误：手动占空比须在 0..255 之间\n');
+			exit(1);
+		}
+		cfg.mode = 'manual';
+		cfg.manual_duty = duty;
+		core.save_config(cfg);
+		core.signal_daemon_wake();
+		print(sprintf('已切换为手动转速：PWM %d (%d%%)\n', duty, core.duty_to_pct(duty)));
+		exit(0);
+	}
+	usage();
+	exit(1);
+}
+
+if (cmd == 'preset') {
+	let name = ARGV[1];
+	let p = core.PRESETS[name];
+	if (!p) {
+		warn('错误：预设仅支持 silent / balanced / performance\n');
+		exit(1);
+	}
+	let cfg = core.load_config();
+	cfg.mode = 'auto';
+	cfg.preset = p.id;
+	cfg.curve_mode = p.curve_mode;
+	cfg.curve_points = p.curve_points;
+	cfg.hysteresis = p.hysteresis;
+	cfg.min_hold = p.min_hold;
+	cfg.kickstart_enable = p.kickstart_enable;
+	core.save_config(cfg);
+	core.signal_daemon_wake();
+	print(sprintf('已应用预设「%s」\n', p.name));
+	exit(0);
+}
+
+if (cmd == 'selftest') {
+	let sec = core.parse_int(ARGV[1], 5);
+	let req = core.request_selftest(sec, 255);
+	print(sprintf('已触发 %d 秒满速硬件自检\n', req.duration));
+	exit(0);
+}
+
+if (cmd == 'sensors') {
+	let st = core.build_status();
+	for (let s in st.thermal.sensors) {
+		print(sprintf('%-28s %-14s %7s  [%s]%s\n',
+			s.id, s.name,
+			s.temp_c != null ? sprintf('%.1f°C', s.temp_c) : 'N/A',
+			s.active ? (s.is_dominant ? '主热源' : '参与仲裁') : (s.reason || '已排除'),
+			'  ' + s.path));
+	}
+	exit(0);
+}
+
+if (cmd == 'adapters') {
+	let st = core.build_status();
+	for (let a in st.adapters) {
+		let cur = (st.active_adapter && st.active_adapter.id == a.id) ? '*' : ' ';
+		print(sprintf('%s %-24s %-10s writable=%s %s%s\n',
+			cur, a.id, a.type, a.writable ? 'yes' : 'no', a.path,
+			a.rpm_path ? (' (tach: ' + a.rpm_path + ')') : ''));
+	}
+	exit(0);
+}
+
+if (cmd == 'logs') {
+	let lim = core.parse_int(ARGV[1], 60);
+	for (let l in core.read_logs(lim))
+		print(l + '\n');
+	exit(0);
+}
+
+if (cmd == 'reload') {
+	core.signal_daemon_wake();
+	print('已发送热重载信号\n');
+	exit(0);
+}
+
+usage();
+exit(1);

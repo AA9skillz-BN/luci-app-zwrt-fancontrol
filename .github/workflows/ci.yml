@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check JavaScript syntax & UI behavior
         run: |
@@ -33,7 +33,7 @@ jobs:
 
       - name: Restore cached ucode interpreter
         id: ucode-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/ci-ucode
           key: zwrt-fan-ucode-v2-ubuntu2404-${{ env.UCODE_REV }}

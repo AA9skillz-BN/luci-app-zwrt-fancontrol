@@ -1121,7 +1121,7 @@ export function eval_linear_raw(temp, pts) {
 		let a = pts[i];
 		let b = pts[i + 1];
 		if (temp >= a.t && temp <= b.t) {
-			let ratio = (temp - a.t) / (b.t - a.t);
+			let ratio = ((temp - a.t) * 1.0) / ((b.t - a.t) * 1.0);
 			return clamp(round_int(a.d + ratio * (b.d - a.d)), 0, 255);
 		}
 	}
@@ -1151,7 +1151,7 @@ function eval_temp_for_duty_linear(duty, pts) {
 		if (duty >= a.d && duty <= b.d) {
 			if (b.d == a.d)
 				return a.t;
-			return a.t + ((duty - a.d) * (b.t - a.t)) / (b.d - a.d);
+			return a.t + (((duty - a.d) * (b.t - a.t)) * 1.0) / ((b.d - a.d) * 1.0);
 		}
 	}
 	return pts[n - 1].t;

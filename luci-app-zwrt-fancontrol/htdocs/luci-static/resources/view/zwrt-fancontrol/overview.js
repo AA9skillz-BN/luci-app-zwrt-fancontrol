@@ -1239,7 +1239,7 @@ return view.extend({
 				}, [ '高温守护 ' + draft.temp_crit + '°C' ]));
 			}
 
-			// Live operating point overlay
+			// Live operating point overlay (dot on curve + non-overlapping top-left pill)
 			var peakT = status && status.thermal ? status.thermal.peak_temp : null;
 			var liveD = status && status.fan ? status.fan.duty : null;
 			if (peakT !== null && peakT !== undefined && liveD !== null && liveD !== undefined) {
@@ -1247,17 +1247,21 @@ return view.extend({
 				var oy = mapY(liveD);
 				svg.appendChild(svgEl('circle', {
 					'cx': ox, 'cy': oy, 'r': '10',
-					'fill': '#f97316', 'opacity': '0.2'
+					'fill': '#f97316', 'opacity': '0.22'
 				}));
 				svg.appendChild(svgEl('circle', {
 					'cx': ox, 'cy': oy, 'r': '5',
 					'fill': '#f97316', 'stroke': '#fff', 'stroke-width': '2'
 				}));
+				svg.appendChild(svgEl('circle', {
+					'cx': pad.l + 12, 'cy': pad.t + 10, 'r': '4',
+					'fill': '#f97316'
+				}));
 				svg.appendChild(svgEl('text', {
-					'x': clamp(ox + 10, pad.l + 4, W - 95),
-					'y': clamp(oy - 8, pad.t + 14, pad.t + ph - 6),
+					'x': pad.l + 21,
+					'y': pad.t + 14,
 					'font-size': '11', 'font-weight': '700', 'fill': '#f97316'
-				}, [ '当前 ' + Number(peakT).toFixed(1) + '°C · ' + dutyToPct(liveD) + '%' ]));
+				}, [ '当前工况 ' + Number(peakT).toFixed(1) + '°C · ' + dutyToPct(liveD) + '%' ]));
 			}
 
 			// Draggable control point handles

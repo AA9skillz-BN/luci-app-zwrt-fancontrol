@@ -265,6 +265,8 @@
 	background: var(--zf-sub);
 	color: var(--zf-muted);
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	flex-shrink: 0;
 }
 
 .zfan-pill.is-ok {
@@ -744,6 +746,11 @@
 	color: var(--zf-muted);
 }
 
+.zfan-field-inline > span {
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
 .zfan-input,
 .zfan-select {
 	width: 100%;
@@ -751,7 +758,7 @@
 	padding: 7px 10px;
 	border-radius: 8px;
 	border: 1px solid var(--zf-line);
-	background: var(--zf-bg);
+	background-color: var(--zf-bg);
 	color: var(--zf-fg);
 	font-size: 13px;
 	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -759,6 +766,8 @@
 
 .zfan-select {
 	font-family: inherit;
+	padding-right: 30px;
+	background-repeat: no-repeat;
 }
 
 .zfan-input:focus,

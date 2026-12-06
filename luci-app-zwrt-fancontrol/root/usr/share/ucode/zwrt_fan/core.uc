@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -888,7 +888,7 @@ function classify_sensor(hw_name, label, idx) {
 	if (match(combined, /mt79|ath|iwlwifi|wlan|wifi/))
 		return { category: 'wifi', display: label || ('Wi-Fi · ' + hw_name) };
 	if (match(combined, /mdio|phy|eth|mt7530|switch|gmac/))
-		return { category: 'phy', display: label || ('以太网 PHY · ' + hw_name) };
+		return { category: 'phy', display: label || '以太网 PHY' };
 	if (match(combined, /nvme|drivetemp|sata|ssd/))
 		return { category: 'storage', display: label || ('存储 · ' + hw_name) };
 	if (match(combined, /cpu|coretemp|k10temp|soc|x86_pkg|acpitz|package|bigcore|littlecore/)) {

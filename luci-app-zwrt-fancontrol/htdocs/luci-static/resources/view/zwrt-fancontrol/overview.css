@@ -996,3 +996,190 @@ html[data-density="compact"] .zfan-card { padding: 12px 14px; }
 html[data-density="compact"] .zfan-form-row { padding-bottom: 7px; }
 html[data-density="compact"] .zfan-preset-card { padding: 10px 12px; }
 html[data-density="compact"] .zfan-matrix-row { padding: 7px 10px; }
+
+/* ==================== v1.2.0: Circular Gauge, Thermal Hue, Trend Arrows & Sticky Savebar ==================== */
+.zfan-hero.is-cool::before { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--zf-cool) 14%, transparent), transparent 56%); }
+.zfan-hero.is-ok::before { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--zf-ok) 13%, transparent), transparent 56%); }
+.zfan-hero.is-warn::before { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--zf-warn) 15%, transparent), transparent 56%); }
+.zfan-hero.is-hot::before { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--zf-hot) 16%, transparent), transparent 56%); }
+.zfan-hero.is-err::before { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--zf-err) 18%, transparent), transparent 56%); }
+
+.zfan-rotor-ring {
+	width: 78px;
+	height: 78px;
+	border-radius: 50%;
+	transition: color 0.25s ease, border-color 0.25s ease, background-color 0.25s ease;
+}
+.zfan-rotor-ring.is-cool { color: var(--zf-cool); }
+.zfan-rotor-ring.is-ok { color: var(--zf-ok); }
+.zfan-rotor-ring.is-warn { color: var(--zf-warn); }
+.zfan-rotor-ring.is-hot,
+.zfan-rotor-ring.is-err { color: var(--zf-err); }
+
+.zfan-rotor-ring.is-spinning::after {
+	content: "";
+	position: absolute;
+	inset: -5px;
+	border-radius: 50%;
+	border: 1.5px solid currentColor;
+	opacity: 0;
+	pointer-events: none;
+	animation: zfan-halo-breathe 3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+@keyframes zfan-halo-breathe {
+	0% { transform: scale(0.95); opacity: 0.38; }
+	72% { transform: scale(1.09); opacity: 0; }
+	100% { transform: scale(1.09); opacity: 0; }
+}
+
+.zfan-gauge-svg {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+}
+.zfan-gauge-track {
+	stroke: color-mix(in srgb, var(--zf-fg) 10%, transparent);
+}
+.zfan-gauge-arc {
+	stroke: currentColor;
+	transition: stroke-dashoffset 0.45s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.25s ease;
+}
+
+/* Dominant Sensor Top Stripe + Pulse Dot + Delta Trend */
+.zfan-sensor-card.is-dominant {
+	box-shadow: inset 0 2.5px 0 var(--zf-brand);
+}
+.zfan-sensor-name {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.zfan-dom-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--zf-brand);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--zf-brand) 22%, transparent);
+	flex-shrink: 0;
+}
+.zfan-sensor-temp {
+	display: flex;
+	align-items: baseline;
+	gap: 6px;
+}
+.zfan-trend {
+	font-size: 13px;
+	font-weight: 700;
+	line-height: 1;
+}
+.zfan-trend.is-up { color: var(--zf-hot); }
+.zfan-trend.is-down { color: var(--zf-cool); }
+.zfan-trend.is-flat { color: var(--zf-muted); opacity: 0.65; }
+
+/* Preset Cards with Icons & Active Top Stripe */
+.zfan-preset-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.zfan-preset-ico {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 26px;
+	border-radius: 8px;
+	background: var(--zf-bg);
+	border: 1px solid var(--zf-line);
+	color: var(--zf-muted);
+	flex-shrink: 0;
+	transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+}
+.zfan-preset-card.is-active {
+	box-shadow: inset 0 2.5px 0 var(--zf-brand);
+}
+.zfan-preset-card.is-active .zfan-preset-ico {
+	color: var(--zf-brand);
+	border-color: color-mix(in srgb, var(--zf-brand) 42%, transparent);
+	background: color-mix(in srgb, var(--zf-brand) 12%, var(--zf-bg));
+}
+.zfan-preset-check {
+	margin-left: auto;
+	font-size: 11px;
+	font-weight: 700;
+	color: var(--zf-brand);
+	white-space: nowrap;
+}
+
+/* Sticky Savebar & Theme v1.5.3 Optical Polish */
+.zfan-save-status {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.zfan-save-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--zf-ok);
+	flex-shrink: 0;
+}
+.zfan-savebar.is-dirty {
+	position: sticky;
+	bottom: 12px;
+	z-index: 40;
+	border-color: color-mix(in srgb, var(--zf-warn) 52%, var(--zf-line));
+	background: var(--zw-surface-elevated, var(--zf-bg));
+	box-shadow: 0 12px 32px -10px rgba(2, 6, 23, 0.35);
+}
+.zfan-savebar.is-dirty .zfan-save-dot {
+	background: var(--zf-warn);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--zf-warn) 24%, transparent);
+}
+.zfan-spintest-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 10px 12px;
+	margin-bottom: 14px;
+	border-radius: 11px;
+	background: var(--zf-sub);
+	border: 1px dashed var(--zf-line);
+}
+.zfan-btn-primary,
+.zfan-tab.is-active,
+.zfan-mode-btn.is-active {
+	background: var(--zw-btn-primary-bg, var(--zf-brand));
+	box-shadow: var(--zw-btn-primary-shadow, none);
+}
+.zfan-input,
+.zfan-select {
+	box-shadow: var(--zw-input-shadow, none);
+}
+
+@media (hover: hover) {
+	.zfan-preset-card:hover {
+		transform: translateY(-1px);
+		background: var(--zw-row-hover, var(--zf-sub));
+	}
+	.zfan-form-row {
+		padding: 6px 8px 10px;
+		margin: 0 -8px;
+		border-radius: 8px;
+		transition: background-color 0.14s ease;
+	}
+	.zfan-form-row:hover {
+		background: var(--zw-row-hover, transparent);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.zfan-rotor-svg,
+	.zfan-rotor-ring.is-spinning::after {
+		animation: none !important;
+	}
+}

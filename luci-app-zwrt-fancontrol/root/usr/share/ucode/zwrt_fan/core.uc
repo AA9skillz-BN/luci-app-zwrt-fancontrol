@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -254,6 +254,8 @@ export function default_config() {
 		poll_interval: 5,
 		hysteresis: 4,
 		min_hold: 60,
+		ramp_step: 0,
+		temp_ema_alpha: 0,
 		kickstart_enable: true,
 		kickstart_duty: 200,
 		kickstart_sec: 2,
@@ -264,6 +266,7 @@ export function default_config() {
 		stop_duty: 64,
 		agg_mode: 'max',
 		modem_enable: true,
+		modem_temp_offset: 0,
 		slow_interval: 30,
 		disabled_sensors: [],
 		night_quiet_enable: false,
@@ -363,6 +366,8 @@ export function load_config(c_override) {
 	cfg.poll_interval = clamp(parse_int(get('poll_interval'), cfg.poll_interval), 2, 60);
 	cfg.hysteresis = clamp(parse_int(get('hysteresis'), cfg.hysteresis), 0, 20);
 	cfg.min_hold = clamp(parse_int(get('min_hold'), cfg.min_hold), 0, 600);
+	cfg.ramp_step = clamp(parse_int(get('ramp_step'), cfg.ramp_step), 0, 128);
+	cfg.temp_ema_alpha = clamp(parse_int(get('temp_ema_alpha'), cfg.temp_ema_alpha), 0, 100);
 	cfg.kickstart_enable = parse_bool(get('kickstart_enable'), cfg.kickstart_enable);
 	cfg.kickstart_duty = clamp(parse_int(get('kickstart_duty'), cfg.kickstart_duty), 64, 255);
 	cfg.kickstart_sec = clamp(parse_int(get('kickstart_sec'), cfg.kickstart_sec), 1, 10);
@@ -371,7 +376,11 @@ export function load_config(c_override) {
 	cfg.fail_duty = clamp(parse_int(get('fail_duty'), cfg.fail_duty), 0, 255);
 	cfg.fail_count = clamp(parse_int(get('fail_count'), cfg.fail_count), 1, 20);
 	cfg.stop_duty = clamp(parse_int(get('stop_duty'), cfg.stop_duty), 0, 255);
+	let agg = get('agg_mode');
+	if (agg == 'max' || agg == 'avg')
+		cfg.agg_mode = agg;
 	cfg.modem_enable = parse_bool(get('modem_enable'), cfg.modem_enable);
+	cfg.modem_temp_offset = clamp(parse_int(get('modem_temp_offset'), cfg.modem_temp_offset), -15, 15);
 	cfg.slow_interval = clamp(parse_int(get('slow_interval'), cfg.slow_interval), 10, 300);
 	cfg.disabled_sensors = parse_disabled_sensors(get('disabled_sensors'));
 	cfg.night_quiet_enable = parse_bool(get('night_quiet_enable'), cfg.night_quiet_enable);
@@ -445,12 +454,15 @@ export function validate_config_patch(patch, base) {
 		[ 'poll_interval', 2, 60, '采样周期(秒)' ],
 		[ 'hysteresis', 0, 20, '防抖迟滞(°C)' ],
 		[ 'min_hold', 0, 600, '最小保持时间(秒)' ],
+		[ 'ramp_step', 0, 128, 'PWM 斜坡缓变步长' ],
+		[ 'temp_ema_alpha', 0, 100, '温度 EMA 平滑系数(%)' ],
 		[ 'kickstart_duty', 64, 255, '启动脉冲占空比' ],
 		[ 'kickstart_sec', 1, 10, '启动脉冲时长(秒)' ],
 		[ 'temp_crit', 60, 120, '高温守护阈值(°C)' ],
 		[ 'fail_duty', 0, 255, '失效兜底占空比' ],
 		[ 'fail_count', 1, 20, '连续失效计数' ],
 		[ 'stop_duty', 0, 255, '停机保底占空比' ],
+		[ 'modem_temp_offset', -15, 15, '5G 模组温度偏置(°C)' ],
 		[ 'slow_interval', 10, 300, '外部模组采样周期(秒)' ],
 		[ 'night_start', 0, 23, '夜间静音开始小时' ],
 		[ 'night_end', 0, 23, '夜间静音结束小时' ],
@@ -470,6 +482,12 @@ export function validate_config_patch(patch, base) {
 	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable' ]) {
 		if (bk in patch)
 			cfg[bk] = parse_bool(patch[bk], cfg[bk]);
+	}
+
+	if ('agg_mode' in patch) {
+		if (patch.agg_mode != 'max' && patch.agg_mode != 'avg')
+			return { ok: false, error: '传感器聚合模式仅支持 max 或 avg' };
+		cfg.agg_mode = patch.agg_mode;
 	}
 
 	if ('disabled_sensors' in patch)
@@ -514,6 +532,8 @@ export function save_config(cfg, c_override) {
 	c.set(CONFIG_PKG, CONFIG_SEC, 'poll_interval', '' + int(cfg.poll_interval));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'hysteresis', '' + int(cfg.hysteresis));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'min_hold', '' + int(cfg.min_hold));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'ramp_step', '' + int(cfg.ramp_step || 0));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'temp_ema_alpha', '' + int(cfg.temp_ema_alpha || 0));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_enable', cfg.kickstart_enable ? '1' : '0');
 	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_duty', '' + int(cfg.kickstart_duty));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'kickstart_sec', '' + int(cfg.kickstart_sec));
@@ -524,6 +544,7 @@ export function save_config(cfg, c_override) {
 	c.set(CONFIG_PKG, CONFIG_SEC, 'stop_duty', '' + int(cfg.stop_duty));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'agg_mode', cfg.agg_mode || 'max');
 	c.set(CONFIG_PKG, CONFIG_SEC, 'modem_enable', cfg.modem_enable ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'modem_temp_offset', '' + int(cfg.modem_temp_offset || 0));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'slow_interval', '' + int(cfg.slow_interval));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'disabled_sensors', join(' ', cfg.disabled_sensors || []));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'night_quiet_enable', cfg.night_quiet_enable ? '1' : '0');
@@ -1079,6 +1100,8 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 			let id = 'modem:5g';
 			let en = !disabled[id];
 			let check = validate_temp_reading(cache.temp_c);
+			let offset = clamp(parse_int(cfg.modem_temp_offset, 0), -15, 15);
+			let eff_t = (cache.temp_c != null) ? (round_int((cache.temp_c + offset) * 10.0) / 10.0) : null;
 			push(sensors, {
 				id: id,
 				name: '5G 模组',
@@ -1086,17 +1109,21 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 				category: 'modem',
 				path: cache.source == 'fm350d' ? 'fm350d status' : (cache.source || 'modem'),
 				temp_c: cache.temp_c,
+				effective_temp_c: eff_t,
+				offset_c: offset,
 				valid: check.valid,
 				enabled: en,
 				active: check.valid && en,
 				age_sec: ts - (cache.ts || ts),
-				reason: !en ? '已手动排除温控仲裁' : check.reason
+				reason: !en ? '已手动排除温控仲裁' : (check.reason || (offset != 0 ? sprintf('仲裁偏置 %+d°C (等效 %.1f°C)', offset, eff_t) : null))
 			});
 		}
 	}
 
-	// Aggregate peak temperature across active sensors
+	// Aggregate temperature across active sensors (max or avg, honoring modem_temp_offset)
 	let peak_temp = null;
+	let raw_peak_temp = null;
+	let sum_temp = 0.0;
 	let dominant = null;
 	let valid_count = 0;
 	let active_count = 0;
@@ -1105,12 +1132,19 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 			valid_count++;
 		if (s.active) {
 			active_count++;
-			if (peak_temp == null || s.temp_c > peak_temp) {
-				peak_temp = s.temp_c;
+			let eff = (s.effective_temp_c != null) ? s.effective_temp_c : s.temp_c;
+			sum_temp += eff;
+			if (raw_peak_temp == null || s.temp_c > raw_peak_temp)
+				raw_peak_temp = s.temp_c;
+			if (peak_temp == null || eff > peak_temp) {
+				peak_temp = eff;
 				dominant = s;
 			}
 		}
 	}
+
+	if (cfg.agg_mode == 'avg' && active_count > 1)
+		peak_temp = round_int((sum_temp / (active_count * 1.0)) * 10.0) / 10.0;
 
 	for (let s in sensors)
 		s.is_dominant = (dominant != null && s.id == dominant.id);
@@ -1118,6 +1152,8 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 	return {
 		sensors: sensors,
 		peak_temp: peak_temp,
+		raw_peak_temp: raw_peak_temp,
+		agg_mode: cfg.agg_mode || 'max',
 		dominant_id: dominant ? dominant.id : null,
 		dominant_name: dominant ? dominant.name : null,
 		valid_count: valid_count,
@@ -1198,27 +1234,30 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		selftest_remaining: 0,
 		need_kickstart: false,
 		night_quiet_active: false,
+		ramping: false,
+		ema_temp: null,
 		hold_remaining: 0,
 		band_idx: ctrl.band_idx ?? 0
 	};
 
-	// 1. Hardware 5s self-test override
+	// 1. Hardware self-test / spin-start calibration override
 	if (ctrl.selftest_until && ts < ctrl.selftest_until) {
 		out.target_duty = ctrl.selftest_duty ?? 255;
 		out.mode_effective = 'selftest';
 		out.selftest_active = true;
 		out.selftest_remaining = ctrl.selftest_until - ts;
-		out.reason = sprintf('硬件满速自检中（剩余 %ds）', out.selftest_remaining);
+		out.reason = sprintf('硬件试转测试中 · %d%%（剩余 %ds）', duty_to_pct(out.target_duty), out.selftest_remaining);
 		ctrl.last_duty = out.target_duty;
 		return out;
 	}
 
-	// 2. Critical thermal guard (overrides even manual mode!)
-	if (cfg.crit_guard && summary.peak_temp != null && summary.peak_temp >= cfg.temp_crit) {
+	// 2. Critical thermal guard (always uses RAW un-smoothed temp; overrides manual, night quiet & ramp!)
+	let crit_t = (summary.raw_peak_temp != null) ? summary.raw_peak_temp : summary.peak_temp;
+	if (cfg.crit_guard && crit_t != null && crit_t >= cfg.temp_crit) {
 		out.target_duty = 255;
 		out.mode_effective = 'crit_guard';
 		out.crit_active = true;
-		out.reason = sprintf('高温守护触发：%.1f°C ≥ %d°C，强制全速', summary.peak_temp, cfg.temp_crit);
+		out.reason = sprintf('高温守护触发：%.1f°C ≥ %d°C，强制全速', crit_t, cfg.temp_crit);
 		ctrl.fail_streak = 0;
 		ctrl.crit_latched = true;
 		ctrl.last_duty = 255;
@@ -1229,7 +1268,7 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 	// Release critical latch only after cooling below temp_crit - hysteresis
 	if (ctrl.crit_latched) {
 		let release_t = cfg.temp_crit - (cfg.hysteresis > 0 ? cfg.hysteresis : 2);
-		if (summary.peak_temp != null && summary.peak_temp > release_t) {
+		if (crit_t != null && crit_t > release_t) {
 			out.target_duty = 255;
 			out.mode_effective = 'crit_guard';
 			out.crit_active = true;
@@ -1272,8 +1311,17 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 	}
 	ctrl.fail_streak = 0;
 
-	// 5. Auto curve evaluation (linear or stepped)
+	// 5. Auto curve evaluation (optional EMA smoothing + linear or stepped)
 	let temp = summary.peak_temp;
+	let ema_alpha = clamp(parse_int(cfg.temp_ema_alpha, 0), 0, 100);
+	if (ema_alpha > 0 && ema_alpha < 100) {
+		let a = ema_alpha / 100.0;
+		ctrl.ema_temp = (ctrl.ema_temp == null) ? temp : (a * temp + (1.0 - a) * ctrl.ema_temp);
+		temp = round_int(ctrl.ema_temp * 10.0) / 10.0;
+		out.ema_temp = temp;
+	} else {
+		ctrl.ema_temp = temp;
+	}
 	let cur_duty = ctrl.last_duty;
 	let last_ts = ctrl.last_change_ts || 0;
 	let elapsed = last_ts > 0 ? (ts - last_ts) : cfg.min_hold;
@@ -1353,11 +1401,28 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		}
 	}
 
+	// Persist desired post-curve duty before applying slew-rate ramping
+	ctrl.last_duty = out.target_duty;
+
+	// 5c. Optional PWM soft-ramp slew-rate limiter (smooths abrupt acoustic jumps)
+	let ramp = clamp(parse_int(cfg.ramp_step, 0), 0, 128);
+	if (ramp > 0 && ctrl.last_written_duty != null) {
+		let prev_w = ctrl.last_written_duty;
+		if (out.target_duty > prev_w && (out.target_duty - prev_w) > ramp) {
+			out.target_duty = prev_w + ramp;
+			out.ramping = true;
+			out.reason = out.reason + sprintf(' · 缓升中 (%d%%)', duty_to_pct(out.target_duty));
+		} else if (out.target_duty < prev_w && (prev_w - out.target_duty) > ramp) {
+			out.target_duty = prev_w - ramp;
+			out.ramping = true;
+			out.reason = out.reason + sprintf(' · 缓降中 (%d%%)', duty_to_pct(out.target_duty));
+		}
+	}
+
 	// 6. Startup Kickstart anti-stall check
 	if (cfg.kickstart_enable && ctrl.last_written_duty === 0 && out.target_duty > 0 && out.target_duty < cfg.kickstart_duty)
 		out.need_kickstart = true;
 
-	ctrl.last_duty = out.target_duty;
 	return out;
 }
 
@@ -1441,7 +1506,7 @@ export function is_daemon_alive(st, now) {
 export function request_selftest(duration_sec, duty) {
 	ensure_run_dir();
 	let sec = clamp(parse_int(duration_sec, 5), 2, 15);
-	let d = clamp(parse_int(duty, 255), 64, 255);
+	let d = clamp(parse_int(duty, 255), 32, 255);
 	let payload = { until: time() + sec, duty: d, duration: sec };
 	atomic_write(run_dir() + '/selftest.json', sprintf('%J\n', payload));
 	signal_daemon_wake();
@@ -1519,6 +1584,9 @@ export function build_status(c_override) {
 			fail_safe_active: daemon_running && st ? !!st.fail_safe_active : false,
 			kickstart_active: daemon_running && st ? !!st.kickstart_active : false,
 			night_quiet_active: daemon_running && st ? !!st.night_quiet_active : false,
+			ramping: daemon_running && st ? !!st.ramping : false,
+			stall_detected: daemon_running && st ? !!st.stall_detected : false,
+			ema_temp: daemon_running && st ? st.ema_temp : null,
 			hold_remaining: daemon_running && st ? (st.hold_remaining || 0) : 0,
 			selftest_remaining: st_rem
 		},

@@ -43,6 +43,9 @@ let ctrl = {
 	band_idx: null,
 	fail_streak: 0,
 	crit_latched: false,
+	ema_temp: null,
+	stall_streak: 0,
+	stall_recover_ts: 0,
 	selftest_until: 0,
 	selftest_duty: 255
 };
@@ -80,10 +83,11 @@ while (running) {
 	}
 
 	let cfg = core.load_config();
-	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d',
+	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d',
 		cfg.mode, cfg.manual_duty, cfg.curve_mode,
 		core.format_curve_points(cfg.curve_points), cfg.hysteresis, cfg.min_hold,
-		cfg.night_quiet_enable ? 1 : 0, cfg.night_start, cfg.night_end, cfg.night_max_duty);
+		cfg.night_quiet_enable ? 1 : 0, cfg.night_start, cfg.night_end, cfg.night_max_duty,
+		cfg.ramp_step || 0, cfg.temp_ema_alpha || 0, cfg.agg_mode || 'max', cfg.modem_temp_offset || 0);
 
 	if (sig != last_cfg_signature) {
 		if (length(last_cfg_signature) > 0) {
@@ -173,6 +177,33 @@ while (running) {
 		let cur_rpm = write_res.rpm != null ? write_res.rpm : hw_before.rpm;
 		let state_ts = time();
 
+		// Tachometer stall detection & one-shot kickstart rescue (only when board has RPM tach)
+		let stall_detected = false;
+		if (adapter && adapter.rpm_path && cur_duty != null && cur_duty >= 64 && cur_rpm === 0) {
+			ctrl.stall_streak = (ctrl.stall_streak || 0) + 1;
+			if (ctrl.stall_streak >= 3) {
+				stall_detected = true;
+				if ((state_ts - (ctrl.stall_recover_ts || 0)) >= 60) {
+					ctrl.stall_recover_ts = state_ts;
+					core.log_event(cfg, 1, sprintf('检测到风扇疑似堵转 (PWM %d 但 0 RPM)，尝试高压脉冲脱困', cur_duty));
+					if (adapter.writable) {
+						core.write_adapter_duty(adapter, cfg.kickstart_duty || 255);
+						sleep(1500);
+						let rescue_res = core.write_adapter_duty(adapter, cur_duty);
+						if (rescue_res.rpm != null)
+							cur_rpm = rescue_res.rpm;
+						if (cur_rpm > 0) {
+							ctrl.stall_streak = 0;
+							stall_detected = false;
+							core.log_event(cfg, 2, sprintf('风扇堵转脱困成功 (%d RPM)', cur_rpm));
+						}
+					}
+				}
+			}
+		} else {
+			ctrl.stall_streak = 0;
+		}
+
 		core.write_state({
 			pid: pid,
 			ts: state_ts,
@@ -188,6 +219,9 @@ while (running) {
 			fail_safe_active: decision.fail_safe_active,
 			kickstart_active: kickstart_active,
 			night_quiet_active: decision.night_quiet_active,
+			ramping: !!decision.ramping,
+			stall_detected: stall_detected,
+			ema_temp: decision.ema_temp,
 			hold_remaining: decision.hold_remaining,
 			peak_temp: sensors.peak_temp,
 			dominant_id: sensors.dominant_id,

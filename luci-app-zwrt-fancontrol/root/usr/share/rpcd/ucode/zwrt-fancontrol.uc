@@ -149,17 +149,19 @@ return {
 		},
 
 		selftest: {
-			args: { duration: 5 },
+			args: { duration: 5, duty: 255 },
 			call: function(req) {
 				let st = core.read_state();
 				if (!core.is_daemon_alive(st, time()))
 					return { ok: false, error: '温控守护进程未运行，请先启动服务后再执行硬件自检' };
 
 				let sec = core.clamp(core.parse_int(req.args.duration, 5), 2, 15);
-				let payload = core.request_selftest(sec, 255);
+				let duty = core.clamp(core.parse_int(req.args.duty, 255), 32, 255);
+				let payload = core.request_selftest(sec, duty);
 				return {
 					ok: true,
 					duration: payload.duration,
+					duty: payload.duty,
 					until: payload.until
 				};
 			}

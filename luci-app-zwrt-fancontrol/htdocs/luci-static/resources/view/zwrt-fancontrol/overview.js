@@ -11,7 +11,7 @@ var callClearLogs = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'clear
 var callSetMode = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'set_mode', params: [ 'mode', 'manual_duty' ], expect: {} });
 var callApplyPreset = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'apply_preset', params: [ 'preset' ], expect: {} });
 var callSetConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'set_config', params: [ 'config' ], expect: {} });
-var callSelftest = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'selftest', params: [ 'duration' ], expect: {} });
+var callSelftest = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'selftest', params: [ 'duration', 'duty' ], expect: {} });
 var callServiceAction = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'service_action', params: [ 'action' ], expect: {} });
 var callExportConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'export_config', expect: {} });
 var callImportConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'import_config', params: [ 'config' ], expect: {} });
@@ -100,7 +100,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-fan-css': '1',
-		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.1.0'
+		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.2.0'
 	}));
 }
 
@@ -280,6 +280,49 @@ function buildRotorSvg() {
 	}, blades);
 }
 
+function buildGaugeRingSvg() {
+	var r = 34;
+	var circ = 2 * Math.PI * r;
+	var track = svgEl('circle', {
+		'class': 'zfan-gauge-track',
+		'cx': '40', 'cy': '40', 'r': String(r),
+		'fill': 'none', 'stroke-width': '4.5'
+	});
+	var arc = svgEl('circle', {
+		'class': 'zfan-gauge-arc',
+		'cx': '40', 'cy': '40', 'r': String(r),
+		'fill': 'none', 'stroke-width': '4.5',
+		'stroke-linecap': 'round',
+		'stroke-dasharray': circ.toFixed(2),
+		'stroke-dashoffset': circ.toFixed(2),
+		'transform': 'rotate(-90 40 40)'
+	});
+	var svg = svgEl('svg', {
+		'class': 'zfan-gauge-svg',
+		'viewBox': '0 0 80 80',
+		'aria-hidden': 'true'
+	}, [ track, arc ]);
+	return { svg: svg, arc: arc, circ: circ };
+}
+
+function buildPresetIconSvg(id) {
+	var paths = {
+		silent: [ 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' ],
+		balanced: [ 'M12 2v4', 'M12 18v4', 'M4.93 4.93l2.83 2.83', 'M16.24 16.24l2.83 2.83', 'M2 12h4', 'M18 12h4', 'M4.93 19.07l2.83-2.83', 'M16.24 7.76l2.83-2.83' ],
+		performance: [ 'M13 2 3 14h9l-1 8 10-12h-9l1-8z' ],
+		custom: [ 'M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M1 14h6', 'M9 8h6', 'M17 16h6' ]
+	};
+	var children = (paths[id] || paths.custom).map(function(d) {
+		return svgEl('path', { 'd': d });
+	});
+	return svgEl('svg', {
+		'viewBox': '0 0 24 24', 'width': '16', 'height': '16',
+		'fill': 'none', 'stroke': 'currentColor', 'stroke-width': '1.9',
+		'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+		'aria-hidden': 'true'
+	}, children);
+}
+
 return view.extend({
 	load: function() {
 		injectCss();
@@ -311,6 +354,7 @@ return view.extend({
 		var sliderDragging = false;
 		var busyAction = false;
 		var toastTimer = null;
+		var prevSensorTemps = {};
 
 		var toastText = E('span', {}, '');
 		var toastClose = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '关闭');
@@ -361,7 +405,8 @@ return view.extend({
 		// TAB 1: COCKPIT (Hero + Quick Mode Bar + Slider + Sensors + Trend)
 		// =====================================================================
 		var rotorSvg = buildRotorSvg();
-		var rotorRing = E('div', { 'class': 'zfan-rotor-ring' }, [ rotorSvg ]);
+		var gaugeRing = buildGaugeRingSvg();
+		var rotorRing = E('div', { 'class': 'zfan-rotor-ring' }, [ gaugeRing.svg, rotorSvg ]);
 		var bigPctEl = E('span', { 'class': 'zfan-big-pct' }, '—');
 		var pwmSubEl = E('span', { 'class': 'zfan-pwm-sub' }, 'PWM —/255');
 		var rpmPillEl = E('span', { 'class': 'zfan-pill is-brand', 'style': 'display:none;' }, '');
@@ -500,6 +545,19 @@ return view.extend({
 		var inpPoll = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '2', 'max': '60' });
 		var inpHys = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '20' });
 		var inpHold = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '600' });
+		var selRampStep = E('select', { 'class': 'zfan-select' }, [
+			E('option', { 'value': '0' }, '关闭 (即时响应)'),
+			E('option', { 'value': '32' }, '平滑缓变 (32/轮 · 推荐)'),
+			E('option', { 'value': '16' }, '极柔静音 (16/轮)'),
+			E('option', { 'value': '8' }, '超缓无感 (8/轮)')
+		]);
+		var selEmaAlpha = E('select', { 'class': 'zfan-select' }, [
+			E('option', { 'value': '0' }, '关闭 (原始瞬时温度)'),
+			E('option', { 'value': '50' }, '均衡平滑 (α=0.5 · 推荐)'),
+			E('option', { 'value': '30' }, '强滤波抗尖峰 (α=0.3)')
+		]);
+		selRampStep.addEventListener('change', function() { draft.ramp_step = parseInt(selRampStep.value, 10) || 0; markDirty(); });
+		selEmaAlpha.addEventListener('change', function() { draft.temp_ema_alpha = parseInt(selEmaAlpha.value, 10) || 0; markDirty(); });
 		var swKick = makeSwitch(true, function(v) { draft.kickstart_enable = v; markDirty(); });
 		var inpKickDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '64', 'max': '255' });
 		var inpKickSec = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '1', 'max': '10' });
@@ -514,12 +572,13 @@ return view.extend({
 		var inpNightEnd = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '23' });
 		var inpNightMax = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
 
+		var saveDot = E('span', { 'class': 'zfan-save-dot' });
 		var saveStateText = E('span', { 'style': 'font-size:13px; font-weight:600;' }, '配置与设备同步');
 		var btnDiscard = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '放弃未保存更改');
 		var btnSaveCurve = E('button', { 'class': 'zfan-btn zfan-btn-primary', 'type': 'button' }, '保存并立即生效');
 
 		var saveBar = E('div', { 'class': 'zfan-savebar' }, [
-			saveStateText,
+			E('div', { 'class': 'zfan-save-status' }, [ saveDot, saveStateText ]),
 			E('div', { 'class': 'zfan-actions' }, [ btnDiscard, btnSaveCurve ])
 		]);
 
@@ -599,11 +658,10 @@ return view.extend({
 		btnSaveCurve.addEventListener('click', saveDraftConfig);
 
 		var curvePane = E('div', { 'style': 'display:none; flex-direction:column; gap:16px;' }, [
-			saveBar,
 			E('div', { 'class': 'zfan-card' }, [
 				E('div', { 'class': 'zfan-sec-head' }, [
 					E('h3', { 'class': 'zfan-sec-title' }, '场景温控预设'),
-					E('span', { 'class': 'zfan-sec-sub' }, '点击预设即时载入曲线预览，点击上方保存立即热生效')
+					E('span', { 'class': 'zfan-sec-sub' }, '点击预设即时载入曲线预览，点击底部保存栏立即热生效')
 				]),
 				presetGrid
 			]),
@@ -648,6 +706,20 @@ return view.extend({
 								E('div', { 'class': 'zfan-form-desc' }, '每次调速后至少保持该时长才允许降速（AP3000M 推荐 60s）')
 							]),
 							E('div', { 'class': 'zfan-form-ctrl' }, [ inpHold ])
+						]),
+						E('div', { 'class': 'zfan-form-row' }, [
+							E('div', { 'class': 'zfan-form-info' }, [
+								E('div', { 'class': 'zfan-form-title' }, 'PWM 斜坡缓变 (Soft Ramp)'),
+								E('div', { 'class': 'zfan-form-desc' }, '限制每轮最大 PWM 变化步长，消除风速骤升骤降的突兀风噪（高温守护自动旁路）')
+							]),
+							E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:190px;' }, [ selRampStep ])
+						]),
+						E('div', { 'class': 'zfan-form-row' }, [
+							E('div', { 'class': 'zfan-form-info' }, [
+								E('div', { 'class': 'zfan-form-title' }, '温度 EMA 平滑滤波'),
+								E('div', { 'class': 'zfan-form-desc' }, '滤除短时测速尖峰毛刺防止误加速；高温守护仍直接读取原始瞬时温度')
+							]),
+							E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:190px;' }, [ selEmaAlpha ])
 						]),
 						E('div', { 'class': 'zfan-form-row' }, [
 							E('div', { 'class': 'zfan-form-info' }, [
@@ -714,7 +786,8 @@ return view.extend({
 						])
 					])
 				])
-			])
+			]),
+			saveBar
 		]);
 
 		// =====================================================================
@@ -763,22 +836,34 @@ return view.extend({
 		var btnSvcToggle = E('button', { 'class': 'zfan-btn zfan-btn-warn', 'type': 'button' }, '停止服务');
 		var btnSaveHw = E('button', { 'class': 'zfan-btn zfan-btn-primary', 'type': 'button' }, '保存硬件与传感器设置');
 
-		btnSelftest.addEventListener('click', function() {
+		function triggerSpinTest(duty, label) {
 			if (busyAction)
 				return;
 			busyAction = true;
-			callSelftest(5).then(function(r) {
+			callSelftest(5, duty).then(function(r) {
 				busyAction = false;
 				if (!isRpcOk(r)) {
-					showToast((r && r.error) || '触发硬件自检失败', 'err');
+					showToast((r && r.error) || '触发试转测试失败', 'err');
 					return;
 				}
-				showToast('已启动 5 秒满速硬件自检，请倾听风扇加速响应', 'ok');
+				showToast('已启动 5 秒 ' + label + '（PWM ' + duty + '），结束后自动恢复原策略', 'ok');
 				refreshNow();
 			}).catch(function(e) {
 				busyAction = false;
-				showToast('自检请求异常：' + e, 'err');
+				showToast('试转请求异常：' + e, 'err');
 			});
+		}
+
+		btnSelftest.addEventListener('click', function() { triggerSpinTest(255, '100% 满速自检'); });
+
+		var spinTestBtns = [
+			{ duty: 51, label: '20% 起转测试' },
+			{ duty: 77, label: '30% 静音测试' },
+			{ duty: 102, label: '40% 巡航测试' }
+		].map(function(item) {
+			var b = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, item.label);
+			b.addEventListener('click', function() { triggerSpinTest(item.duty, item.label); });
+			return b;
 		});
 
 		btnSvcRestart.addEventListener('click', function() {
@@ -807,6 +892,13 @@ return view.extend({
 		var swModem = makeSwitch(true, function(v) { draft.modem_enable = v; markDirty(); });
 		var inpSlowInt = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '10', 'max': '300' });
 		bindNumInput(inpSlowInt, 'slow_interval', false);
+		var inpModemOffset = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '-15', 'max': '15' });
+		bindNumInput(inpModemOffset, 'modem_temp_offset', false);
+		var selAggMode = E('select', { 'class': 'zfan-select' }, [
+			E('option', { 'value': 'max' }, '最高温度优先 (max · 推荐)'),
+			E('option', { 'value': 'avg' }, '多源平均温度 (avg · 温和静音)')
+		]);
+		selAggMode.addEventListener('change', function() { draft.agg_mode = selAggMode.value; markDirty(); });
 		var sensorMatrix = E('div', { 'class': 'zfan-matrix' });
 
 		var selLogLevel = E('select', { 'class': 'zfan-select', 'style': 'width:150px;' }, [
@@ -930,6 +1022,10 @@ return view.extend({
 					E('div', { 'class': 'zfan-kv' }, [ E('div', { 'class': 'zfan-kv-k' }, 'Sysfs 控制节点'), kvPath ]),
 					E('div', { 'class': 'zfan-kv' }, [ E('div', { 'class': 'zfan-kv-k' }, '硬件测速针脚 (RPM)'), kvTach ])
 				]),
+				E('div', { 'class': 'zfan-spintest-bar' }, [
+					E('span', { 'class': 'zfan-sec-sub' }, '起转甜点快速试转（5 秒自动恢复，辅助测出最低起转 PWM）：'),
+					E('div', { 'class': 'zfan-actions' }, spinTestBtns)
+				]),
 				E('div', { 'class': 'zfan-form-list' }, [
 					E('div', { 'class': 'zfan-form-row' }, [
 						E('div', { 'class': 'zfan-form-info' }, [
@@ -963,10 +1059,24 @@ return view.extend({
 				E('div', { 'class': 'zfan-form-list', 'style': 'margin-bottom:14px;' }, [
 					E('div', { 'class': 'zfan-form-row' }, [
 						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '多传感器温控聚合策略'),
+							E('div', { 'class': 'zfan-form-desc' }, 'max 取全部有效热源最高值（安全优先）；avg 取多源均值降低单一局部热源扰动')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:220px;' }, [ selAggMode ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
 							E('div', { 'class': 'zfan-form-title' }, '5G 模组低频测温 (fm350d / modem_ctrl)'),
 							E('div', { 'class': 'zfan-form-desc' }, '按下方周期查询外部 5G 模组温度并纳入温控仲裁')
 						]),
 						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:190px;' }, [ swModem.node, inpSlowInt ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '5G 模组仲裁温度偏置 (°C)'),
+							E('div', { 'class': 'zfan-form-desc' }, '5G 模组常态耐温高于 CPU 时可设负偏置（如 -8°C），避免 5G 轻微发热引发风扇偏吵')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl' }, [ inpModemOffset ])
 					])
 				]),
 				sensorMatrix,
@@ -988,12 +1098,14 @@ return view.extend({
 		// =====================================================================
 		function markDirty() {
 			draftDirty = true;
+			saveBar.classList.add('is-dirty');
 			saveStateText.textContent = '有未保存的策略更改（点击保存立即热生效，无需刷新页面）';
 			btnDiscard.disabled = false;
 		}
 
 		function clearDirty() {
 			draftDirty = false;
+			saveBar.classList.remove('is-dirty');
 			saveStateText.textContent = '当前配置已与设备同步';
 			btnDiscard.disabled = true;
 		}
@@ -1096,6 +1208,8 @@ return view.extend({
 				poll_interval: parseInt(draft.poll_interval, 10) || 5,
 				hysteresis: parseInt(draft.hysteresis, 10) || 0,
 				min_hold: parseInt(draft.min_hold, 10) || 0,
+				ramp_step: parseInt(draft.ramp_step, 10) || 0,
+				temp_ema_alpha: parseInt(draft.temp_ema_alpha, 10) || 0,
 				kickstart_enable: !!draft.kickstart_enable,
 				kickstart_duty: parseInt(draft.kickstart_duty, 10) || 200,
 				kickstart_sec: parseInt(draft.kickstart_sec, 10) || 2,
@@ -1104,9 +1218,15 @@ return view.extend({
 				fail_duty: parseInt(draft.fail_duty, 10) || 255,
 				fail_count: parseInt(draft.fail_count, 10) || 3,
 				stop_duty: parseInt(draft.stop_duty, 10) || 64,
+				agg_mode: draft.agg_mode === 'avg' ? 'avg' : 'max',
 				modem_enable: !!draft.modem_enable,
+				modem_temp_offset: parseInt(draft.modem_temp_offset, 10) || 0,
 				slow_interval: parseInt(draft.slow_interval, 10) || 30,
 				disabled_sensors: (draft.disabled_sensors || []).slice(),
+				night_quiet_enable: !!draft.night_quiet_enable,
+				night_start: parseInt(draft.night_start, 10) || 0,
+				night_end: parseInt(draft.night_end, 10) || 0,
+				night_max_duty: parseInt(draft.night_max_duty, 10) || 128,
 				log_level: parseInt(draft.log_level, 10) || 0
 			};
 			callSetConfig(payload).then(function(r) {
@@ -1172,11 +1292,16 @@ return view.extend({
 
 			keys.forEach(function(k) {
 				var p = presets[k] || DEFAULT_PRESETS[k];
+				var isAct = draft.preset === k;
 				var card = E('button', {
-					'class': 'zfan-preset-card' + (draft.preset === k ? ' is-active' : ''),
+					'class': 'zfan-preset-card' + (isAct ? ' is-active' : ''),
 					'type': 'button'
 				}, [
-					E('div', { 'class': 'zfan-preset-title' }, p.name),
+					E('div', { 'class': 'zfan-preset-head' }, [
+						E('span', { 'class': 'zfan-preset-ico' }, [ buildPresetIconSvg(k) ]),
+						E('div', { 'class': 'zfan-preset-title' }, p.name),
+						isAct ? E('span', { 'class': 'zfan-preset-check' }, '✓ 当前') : E('span')
+					]),
 					E('div', { 'class': 'zfan-preset-desc' }, p.desc)
 				]);
 				card.addEventListener('click', function() {
@@ -1193,11 +1318,16 @@ return view.extend({
 				presetGrid.appendChild(card);
 			});
 
+			var customAct = draft.preset === 'custom';
 			var customCard = E('div', {
-				'class': 'zfan-preset-card' + (draft.preset === 'custom' ? ' is-active' : ''),
+				'class': 'zfan-preset-card' + (customAct ? ' is-active' : ''),
 				'style': 'cursor:default;'
 			}, [
-				E('div', { 'class': 'zfan-preset-title' }, '自定义曲线'),
+				E('div', { 'class': 'zfan-preset-head' }, [
+					E('span', { 'class': 'zfan-preset-ico' }, [ buildPresetIconSvg('custom') ]),
+					E('div', { 'class': 'zfan-preset-title' }, '自定义曲线'),
+					customAct ? E('span', { 'class': 'zfan-preset-check' }, '✓ 当前') : E('span')
+				]),
 				E('div', { 'class': 'zfan-preset-desc' }, '拖拽曲线节点或手动微调任意防抖参数自动进入自定义')
 			]);
 			presetCards.custom = customCard;
@@ -1260,23 +1390,28 @@ return view.extend({
 				}, [ deg + '°C' ]));
 			});
 
-			// Hysteresis reference curve (shifted left by -hysteresis °C)
+			// Hysteresis shaded corridor + dashed reference curve (shifted left by -hysteresis °C)
 			var hys = clamp(parseInt(draft.hysteresis, 10) || 0, 0, 20);
+			var mainPath = buildCurvePathData(pts, draft.curve_mode, mapX, mapY, tMin, tMax);
 			if (hys > 0 && pts.length >= 2) {
 				var hysPts = pts.map(function(p) { return { t: Math.max(tMin, p.t - hys), d: p.d }; });
 				var hysPath = buildCurvePathData(hysPts, draft.curve_mode, mapX, mapY, tMin, tMax);
 				svg.appendChild(svgEl('path', {
+					'd': hysPath.area,
+					'fill': 'var(--zf-cool, #0ea5e9)',
+					'opacity': '0.07'
+				}));
+				svg.appendChild(svgEl('path', {
 					'd': hysPath.line,
 					'fill': 'none',
 					'stroke': 'var(--zf-cool, #0ea5e9)',
-					'stroke-width': '1.5',
+					'stroke-width': '1.6',
 					'stroke-dasharray': '4,4',
-					'opacity': '0.55'
+					'opacity': '0.68'
 				}));
 			}
 
 			// Main curve fill + stroke
-			var mainPath = buildCurvePathData(pts, draft.curve_mode, mapX, mapY, tMin, tMax);
 			svg.appendChild(svgEl('path', { 'd': mainPath.area, 'fill': 'url(#zfanCurveGrad)' }));
 			svg.appendChild(svgEl('path', {
 				'd': mainPath.line,
@@ -1300,12 +1435,18 @@ return view.extend({
 				}, [ '高温守护 ' + draft.temp_crit + '°C' ]));
 			}
 
-			// Night quiet ceiling horizontal line
+			// Night quiet ceiling shaded cap + horizontal line
 			if (draft.night_quiet_enable) {
 				var ny = mapY(clamp(parseInt(draft.night_max_duty, 10) || 0, 0, 255));
+				if (ny > pad.t) {
+					svg.appendChild(svgEl('rect', {
+						'x': pad.l, 'y': pad.t, 'width': pw, 'height': Math.max(0, ny - pad.t),
+						'fill': '#8b5cf6', 'opacity': '0.07'
+					}));
+				}
 				svg.appendChild(svgEl('line', {
 					'x1': pad.l, 'y1': ny, 'x2': W - pad.r, 'y2': ny,
-					'stroke': '#8b5cf6', 'stroke-width': '1.4', 'stroke-dasharray': '6,4', 'opacity': '0.85'
+					'stroke': '#8b5cf6', 'stroke-width': '1.5', 'stroke-dasharray': '6,4', 'opacity': '0.88'
 				}));
 				svg.appendChild(svgEl('text', {
 					'x': W - pad.r - 4, 'y': Math.max(pad.t + 12, ny - 5), 'text-anchor': 'end',
@@ -1647,15 +1788,35 @@ return view.extend({
 					var badgeCls = s.is_dominant ? 'zfan-pill is-brand' : (s.active ? 'zfan-pill is-ok' : (!s.valid ? 'zfan-pill is-warn' : 'zfan-pill'));
 					var barPct = (s.valid && s.temp_c != null) ? clamp(Math.round((s.temp_c - 20) * 100 / 80), 4, 100) : 0;
 					var barColor = lvl === 'is-err' ? 'var(--zf-err)' : (lvl === 'is-hot' ? 'var(--zf-hot)' : (lvl === 'is-warn' ? 'var(--zf-warn)' : 'var(--zf-brand)'));
+					var trendNode = null;
+					if (s.valid && s.temp_c != null) {
+						var prevT = prevSensorTemps[s.id];
+						if (prevT !== undefined) {
+							var diffT = s.temp_c - prevT;
+							if (diffT >= 0.3)
+								trendNode = E('span', { 'class': 'zfan-trend is-up', 'title': '较上轮升温' }, '↑');
+							else if (diffT <= -0.3)
+								trendNode = E('span', { 'class': 'zfan-trend is-down', 'title': '较上轮降温' }, '↓');
+							else
+								trendNode = E('span', { 'class': 'zfan-trend is-flat', 'title': '温度平稳' }, '→');
+						}
+						prevSensorTemps[s.id] = s.temp_c;
+					}
 
 					sensorGrid.appendChild(E('div', {
 						'class': 'zfan-sensor-card' + (s.is_dominant ? ' is-dominant' : '') + (!s.active ? ' is-muted' : '')
 					}, [
 						E('div', { 'class': 'zfan-sensor-top' }, [
-							E('span', { 'class': 'zfan-sensor-name', 'title': s.name }, s.name),
+							E('span', { 'class': 'zfan-sensor-name', 'title': s.name }, [
+								s.is_dominant ? E('span', { 'class': 'zfan-dom-dot' }) : null,
+								s.name
+							]),
 							E('span', { 'class': badgeCls }, badgeText)
 						]),
-						E('div', { 'class': 'zfan-sensor-temp ' + lvl }, fmtTemp(s.temp_c)),
+						E('div', { 'class': 'zfan-sensor-temp ' + lvl }, [
+							fmtTemp(s.temp_c),
+							trendNode
+						]),
 						E('div', { 'class': 'zfan-bar-track' }, [
 							E('div', { 'class': 'zfan-bar-fill', 'style': 'width:' + barPct + '%; background:' + barColor + ';' })
 						]),
@@ -1694,6 +1855,8 @@ return view.extend({
 			inpPoll.value = String(draft.poll_interval ?? 5);
 			inpHys.value = String(draft.hysteresis ?? 4);
 			inpHold.value = String(draft.min_hold ?? 60);
+			selRampStep.value = String(draft.ramp_step ?? 0);
+			selEmaAlpha.value = String(draft.temp_ema_alpha ?? 0);
 			swKick.input.checked = !!draft.kickstart_enable;
 			inpKickDuty.value = String(draft.kickstart_duty ?? 200);
 			inpKickSec.value = String(draft.kickstart_sec ?? 2);
@@ -1712,6 +1875,8 @@ return view.extend({
 			inpFreq.value = String(draft.fan_freq ?? 15000);
 			swModem.input.checked = draft.modem_enable !== false;
 			inpSlowInt.value = String(draft.slow_interval ?? 30);
+			inpModemOffset.value = String(draft.modem_temp_offset ?? 0);
+			selAggMode.value = draft.agg_mode === 'avg' ? 'avg' : 'max';
 			selLogLevel.value = String(draft.log_level ?? 1);
 			updateSoftpwmVisibility();
 			renderCurveEditor();
@@ -1733,6 +1898,9 @@ return view.extend({
 			if (fan.crit_active) {
 				warningsBox.appendChild(E('div', { 'class': 'zfan-banner is-err' }, '高温安全守护已触发：风扇正强制满速散热，请检查设备风道与环境温度！'));
 			}
+			if (fan.stall_detected) {
+				warningsBox.appendChild(E('div', { 'class': 'zfan-banner is-err' }, '风扇疑似堵转或停转：当前 PWM 已输出但测速读数为 0 RPM，请检查扇叶与供电线！'));
+			}
 			(st.warnings || []).forEach(function(w) {
 				warningsBox.appendChild(E('div', { 'class': 'zfan-banner' }, w));
 			});
@@ -1748,7 +1916,11 @@ return view.extend({
 				rpmPillEl.style.display = 'none';
 			}
 
-			rotorRing.className = 'zfan-rotor-ring' + (fan.crit_active ? ' is-hot' : (!pct ? ' is-idle' : ''));
+			var tHue = (thermal.peak_temp !== null && thermal.peak_temp !== undefined) ? tempLevelClass(thermal.peak_temp, true) : 'is-cool';
+			heroCard.className = 'zfan-card zfan-hero ' + (fan.crit_active ? 'is-err' : tHue);
+			rotorRing.className = 'zfan-rotor-ring ' + (fan.crit_active ? 'is-hot' : (!pct ? 'is-idle' : ('is-spinning ' + tHue)));
+			var gaugePct = clamp(pct || 0, 0, 100);
+			gaugeRing.arc.setAttribute('stroke-dashoffset', (gaugeRing.circ * (1 - gaugePct / 100)).toFixed(2));
 			if (!pct || pct <= 0) {
 				rotorSvg.classList.add('is-stopped');
 			} else {
@@ -1830,6 +2002,7 @@ return view.extend({
 			btnSvcToggle.textContent = st.daemon_running ? '停止服务' : '启动服务';
 			btnSelftest.disabled = !st.daemon_running || fan.selftest_remaining > 0;
 			btnSelftest.textContent = fan.selftest_remaining > 0 ? ('自检中 (' + fan.selftest_remaining + 's)…') : '5 秒满速硬件自检';
+			spinTestBtns.forEach(function(b) { b.disabled = !st.daemon_running || fan.selftest_remaining > 0; });
 
 			// Populate adapter dropdown options cleanly
 			var curSelPath = draftDirty ? draft.driver_path : (cfg.driver_path || '');

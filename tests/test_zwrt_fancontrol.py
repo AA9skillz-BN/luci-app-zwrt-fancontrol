@@ -333,6 +333,46 @@ assert(nres.night_quiet_active == true && nres.target_duty == 100);
 let ncres = core.compute_control(ncfg, { peak_temp: 96.0 }, nctrl, 2010, 2);
 assert(ncres.crit_active == true && ncres.target_duty == 255);
 
+// 10. v1.2.0: PWM soft-ramp slew-rate limiting + EMA smoothing + modem_temp_offset + agg_mode=avg + custom selftest duty
+let rcfg = core.default_config();
+rcfg.ramp_step = 32;
+rcfg.temp_ema_alpha = 50;
+let rctrl = { last_duty: 128, last_written_duty: 128, last_change_ts: 1000, band_idx: null, fail_streak: 0, crit_latched: false, ema_temp: 50.0 };
+// Transient spike 50 -> 86°C: EMA smooths to 68.0°C -> curve wants 192 -> ramp_step=32 limits output to 160!
+let rr1 = core.compute_control(rcfg, { peak_temp: 86.0, raw_peak_temp: 86.0 }, rctrl, 1005);
+assert(rr1.ema_temp == 68.0 && rr1.ramping == true && rr1.target_duty == 160);
+rctrl.last_written_duty = 160;
+// Next tick at 68°C -> finishes ramping smoothly to 192
+let rr2 = core.compute_control(rcfg, { peak_temp: 68.0, raw_peak_temp: 68.0 }, rctrl, 1010);
+assert(rr2.ramping == false && rr2.target_duty == 192);
+rctrl.last_written_duty = 192;
+// Critical temp 96°C MUST use raw_peak_temp and bypass EMA & ramp_step -> immediate 255!
+let rr3 = core.compute_control(rcfg, { peak_temp: 70.0, raw_peak_temp: 96.0 }, rctrl, 1015);
+assert(rr3.crit_active == true && rr3.target_duty == 255);
+
+// Modem temp offset & agg_mode=avg
+let mcfg = core.default_config();
+mcfg.modem_temp_offset = -10;
+mcfg.agg_mode = 'avg';
+let msum = core.discover_and_read_sensors(mcfg, {}, 1000);
+let mod_s = null;
+for (let s in msum.sensors) {
+	if (s.id == 'modem:5g') mod_s = s;
+}
+assert(mod_s != null && mod_s.temp_c == 44.5 && mod_s.effective_temp_c == 34.5 && msum.agg_mode == 'avg');
+assert(msum.peak_temp < 68.0); // avg of (39, 63, 68, 34.5) = 51.1
+
+// Custom spin-start selftest duty (20% = 51)
+let st_low = core.request_selftest(5, 51);
+assert(st_low.duty == 51 && st_low.duration == 5);
+
+// Reject invalid v1.2.0 config patches
+assert(core.validate_config_patch({ ramp_step: 999 }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ temp_ema_alpha: 150 }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ modem_temp_offset: -30 }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ agg_mode: 'bogus' }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ ramp_step: 24, temp_ema_alpha: 50, modem_temp_offset: -8, agg_mode: 'avg' }, core.default_config()).ok == true);
+
 print('ucode core engine verified\n');
 '''
             res = self.run_ucode(script, env_extra={

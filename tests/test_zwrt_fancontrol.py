@@ -316,6 +316,23 @@ core.append_history(1015, 68.0, 192, null, false);
 let hist = core.read_history();
 assert(length(hist) == 2 && hist[1][1] == 680 && hist[1][2] == 192);
 
+// 9. Night Quiet schedule window & critical-temp override
+let ncfg = core.default_config();
+ncfg.night_quiet_enable = true;
+ncfg.night_start = 23;
+ncfg.night_end = 7;
+ncfg.night_max_duty = 100;
+assert(core.in_night_window(ncfg, 0, 23) == true);
+assert(core.in_night_window(ncfg, 0, 3) == true);
+assert(core.in_night_window(ncfg, 0, 7) == false);
+assert(core.in_night_window(ncfg, 0, 14) == false);
+let nctrl = { last_duty: null, last_written_duty: 64, last_change_ts: 0, band_idx: 0, fail_streak: 0, crit_latched: false };
+let nres = core.compute_control(ncfg, { peak_temp: 75.0 }, nctrl, 2000, 2);
+assert(nres.night_quiet_active == true && nres.target_duty == 100);
+// Critical guard MUST override night quiet ceiling
+let ncres = core.compute_control(ncfg, { peak_temp: 96.0 }, nctrl, 2010, 2);
+assert(ncres.crit_active == true && ncres.target_duty == 255);
+
 print('ucode core engine verified\n');
 '''
             res = self.run_ucode(script, env_extra={

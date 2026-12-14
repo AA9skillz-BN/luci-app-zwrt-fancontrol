@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.1.0';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -266,6 +266,10 @@ export function default_config() {
 		modem_enable: true,
 		slow_interval: 30,
 		disabled_sensors: [],
+		night_quiet_enable: false,
+		night_start: 23,
+		night_end: 7,
+		night_max_duty: 128,
 		log_level: 1,
 		curve_warning: null
 	};
@@ -370,6 +374,10 @@ export function load_config(c_override) {
 	cfg.modem_enable = parse_bool(get('modem_enable'), cfg.modem_enable);
 	cfg.slow_interval = clamp(parse_int(get('slow_interval'), cfg.slow_interval), 10, 300);
 	cfg.disabled_sensors = parse_disabled_sensors(get('disabled_sensors'));
+	cfg.night_quiet_enable = parse_bool(get('night_quiet_enable'), cfg.night_quiet_enable);
+	cfg.night_start = clamp(parse_int(get('night_start'), cfg.night_start), 0, 23);
+	cfg.night_end = clamp(parse_int(get('night_end'), cfg.night_end), 0, 23);
+	cfg.night_max_duty = clamp(parse_int(get('night_max_duty'), cfg.night_max_duty), 0, 255);
 	cfg.log_level = clamp(parse_int(get('log_level'), cfg.log_level), 0, 3);
 	return cfg;
 }
@@ -444,6 +452,9 @@ export function validate_config_patch(patch, base) {
 		[ 'fail_count', 1, 20, '连续失效计数' ],
 		[ 'stop_duty', 0, 255, '停机保底占空比' ],
 		[ 'slow_interval', 10, 300, '外部模组采样周期(秒)' ],
+		[ 'night_start', 0, 23, '夜间静音开始小时' ],
+		[ 'night_end', 0, 23, '夜间静音结束小时' ],
+		[ 'night_max_duty', 0, 255, '夜间最高占空比' ],
 		[ 'log_level', 0, 3, '日志等级' ]
 	];
 	for (let rule in int_rules) {
@@ -456,7 +467,7 @@ export function validate_config_patch(patch, base) {
 		}
 	}
 
-	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable' ]) {
+	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable' ]) {
 		if (bk in patch)
 			cfg[bk] = parse_bool(patch[bk], cfg[bk]);
 	}
@@ -515,6 +526,10 @@ export function save_config(cfg, c_override) {
 	c.set(CONFIG_PKG, CONFIG_SEC, 'modem_enable', cfg.modem_enable ? '1' : '0');
 	c.set(CONFIG_PKG, CONFIG_SEC, 'slow_interval', '' + int(cfg.slow_interval));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'disabled_sensors', join(' ', cfg.disabled_sensors || []));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'night_quiet_enable', cfg.night_quiet_enable ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'night_start', '' + int(cfg.night_start));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'night_end', '' + int(cfg.night_end));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'night_max_duty', '' + int(cfg.night_max_duty));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'log_level', '' + int(cfg.log_level));
 	c.commit(CONFIG_PKG);
 	return true;
@@ -1157,7 +1172,20 @@ function eval_temp_for_duty_linear(duty, pts) {
 	return pts[n - 1].t;
 }
 
-export function compute_control(cfg, summary, ctrl, now) {
+export function in_night_window(cfg, now, hour_override) {
+	if (!cfg || !cfg.night_quiet_enable)
+		return false;
+	let start = clamp(parse_int(cfg.night_start, 23), 0, 23);
+	let end = clamp(parse_int(cfg.night_end, 7), 0, 23);
+	let h = (hour_override != null) ? clamp(parse_int(hour_override, 0), 0, 23) : localtime(now || time()).hour;
+	if (start == end)
+		return true;
+	if (start > end)
+		return (h >= start || h < end);
+	return (h >= start && h < end);
+}
+
+export function compute_control(cfg, summary, ctrl, now, hour_override) {
 	let ts = now || time();
 	let pts = cfg.curve_points;
 	let out = {
@@ -1169,6 +1197,7 @@ export function compute_control(cfg, summary, ctrl, now) {
 		selftest_active: false,
 		selftest_remaining: 0,
 		need_kickstart: false,
+		night_quiet_active: false,
 		hold_remaining: 0,
 		band_idx: ctrl.band_idx ?? 0
 	};
@@ -1312,6 +1341,16 @@ export function compute_control(cfg, summary, ctrl, now) {
 		out.reason = out.hold_remaining > 0
 			? sprintf('平滑温控 · %.1f°C（降速保持剩余 %ds）', temp, out.hold_remaining)
 			: sprintf('平滑线性温控 · %.1f°C -> %d%%', temp, duty_to_pct(out.target_duty));
+	}
+
+	// 5b. Optional Night Quiet ceiling (never overrides Critical Thermal Guard above)
+	if (cfg.night_quiet_enable && in_night_window(cfg, ts, hour_override)) {
+		let cap = clamp(parse_int(cfg.night_max_duty, 128), 0, 255);
+		out.night_quiet_active = true;
+		if (out.target_duty > cap) {
+			out.target_duty = cap;
+			out.reason = out.reason + sprintf(' · 夜间静音限速 ≤%d%%', duty_to_pct(cap));
+		}
 	}
 
 	// 6. Startup Kickstart anti-stall check
@@ -1479,6 +1518,7 @@ export function build_status(c_override) {
 			crit_active: daemon_running && st ? !!st.crit_active : false,
 			fail_safe_active: daemon_running && st ? !!st.fail_safe_active : false,
 			kickstart_active: daemon_running && st ? !!st.kickstart_active : false,
+			night_quiet_active: daemon_running && st ? !!st.night_quiet_active : false,
 			hold_remaining: daemon_running && st ? (st.hold_remaining || 0) : 0,
 			selftest_remaining: st_rem
 		},

@@ -45,5 +45,11 @@ config fan 'main'
 	option slow_interval '30'
 	option disabled_sensors ''
 
+	# 夜间静音时段（限速上限，高温守护仍强制全速兜底）
+	option night_quiet_enable '0'
+	option night_start '23'
+	option night_end '7'
+	option night_max_duty '128'
+
 	# 诊断日志：0=关闭 1=仅错误 2=信息 3=调试
 	option log_level '1'

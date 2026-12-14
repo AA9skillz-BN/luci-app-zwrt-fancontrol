@@ -80,9 +80,10 @@ while (running) {
 	}
 
 	let cfg = core.load_config();
-	let sig = sprintf('%s|%d|%s|%s|%d|%d',
+	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d',
 		cfg.mode, cfg.manual_duty, cfg.curve_mode,
-		core.format_curve_points(cfg.curve_points), cfg.hysteresis, cfg.min_hold);
+		core.format_curve_points(cfg.curve_points), cfg.hysteresis, cfg.min_hold,
+		cfg.night_quiet_enable ? 1 : 0, cfg.night_start, cfg.night_end, cfg.night_max_duty);
 
 	if (sig != last_cfg_signature) {
 		if (length(last_cfg_signature) > 0) {
@@ -186,6 +187,7 @@ while (running) {
 			crit_active: decision.crit_active,
 			fail_safe_active: decision.fail_safe_active,
 			kickstart_active: kickstart_active,
+			night_quiet_active: decision.night_quiet_active,
 			hold_remaining: decision.hold_remaining,
 			peak_temp: sensors.peak_temp,
 			dominant_id: sensors.dominant_id,

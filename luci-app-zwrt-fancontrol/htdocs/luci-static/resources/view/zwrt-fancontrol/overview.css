@@ -989,3 +989,10 @@
 	.zfan-form-row { flex-direction: column; align-items: stretch; }
 	.zfan-form-ctrl { width: 100%; justify-content: flex-start; }
 }
+
+/* Theme v1.4.0 Compact Density Adaptation */
+html[data-density="compact"] .zfan-page { gap: 10px; }
+html[data-density="compact"] .zfan-card { padding: 12px 14px; }
+html[data-density="compact"] .zfan-form-row { padding-bottom: 7px; }
+html[data-density="compact"] .zfan-preset-card { padding: 10px 12px; }
+html[data-density="compact"] .zfan-matrix-row { padding: 7px 10px; }

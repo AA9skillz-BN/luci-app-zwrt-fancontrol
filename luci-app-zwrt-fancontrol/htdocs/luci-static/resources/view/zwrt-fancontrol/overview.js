@@ -61,6 +61,37 @@ var DEFAULT_PRESETS = {
 	}
 };
 
+var FAN_CACHE_KEY = 'zwrt.fan.snapshot.v1';
+var FAN_CACHE_TTL_MS = 180000;
+
+function readFanCache() {
+	if (typeof sessionStorage === 'undefined')
+		return null;
+	try {
+		var raw = sessionStorage.getItem(FAN_CACHE_KEY);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.ts || (Date.now() - obj.ts) > FAN_CACHE_TTL_MS || !obj.status)
+			return null;
+		return obj;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeFanCache(status, history, logs) {
+	if (typeof sessionStorage === 'undefined' || !status)
+		return;
+	try {
+		sessionStorage.setItem(FAN_CACHE_KEY, JSON.stringify({
+			ts: Date.now(),
+			status: status,
+			history: Array.isArray(history) ? history : [],
+			logs: Array.isArray(logs) ? logs : []
+		}));
+	} catch (e) {}
+}
+
 function injectCss() {
 	if (typeof document === 'undefined' || !document.head)
 		return;
@@ -69,7 +100,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-fan-css': '1',
-		'href': L.resource('view/zwrt-fancontrol/overview.css')
+		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.1.0'
 	}));
 }
 
@@ -252,17 +283,25 @@ function buildRotorSvg() {
 return view.extend({
 	load: function() {
 		injectCss();
+		var cached = readFanCache();
+		if (cached)
+			return Promise.resolve([ cached.status, { points: cached.history || [] }, { lines: cached.logs || [] }, true ]);
 		return Promise.all([
 			callStatus().catch(function() { return null; }),
 			callHistory().catch(function() { return { points: [] }; }),
 			callLogs(120).catch(function() { return { lines: [] }; })
-		]);
+		]).then(function(res) {
+			if (res[0])
+				writeFanCache(res[0], res[1] && res[1].points, res[2] && res[2].lines);
+			return [ res[0], res[1], res[2], false ];
+		});
 	},
 
 	render: function(initial) {
 		var status = initial[0] || {};
 		var historyData = (initial[1] && Array.isArray(initial[1].points)) ? initial[1].points : [];
 		var logLines = (initial[2] && Array.isArray(initial[2].lines)) ? initial[2].lines : [];
+		var fromCache = !!initial[3];
 
 		var activeTab = 'cockpit';
 		var draft = cloneConfig(status.config || {});
@@ -329,6 +368,7 @@ return view.extend({
 		var tempPillEl = E('span', { 'class': 'zfan-pill' }, '热源 —');
 		var daemonPillEl = E('span', { 'class': 'zfan-pill' }, '状态未知');
 		var guardPillEl = E('span', { 'class': 'zfan-pill' }, '高温守护');
+		var nightPillEl = E('span', { 'class': 'zfan-pill is-brand', 'style': 'display:none;' }, '夜间静音');
 		var reasonEl = E('div', { 'class': 'zfan-reason' }, '正在读取风扇状态…');
 
 		var modeBtns = {};
@@ -394,7 +434,7 @@ return view.extend({
 					rotorRing,
 					E('div', { 'class': 'zfan-metrics' }, [
 						E('div', { 'class': 'zfan-metric-row' }, [ bigPctEl, pwmSubEl, rpmPillEl ]),
-						E('div', { 'class': 'zfan-pills' }, [ tempPillEl, daemonPillEl, guardPillEl ]),
+						E('div', { 'class': 'zfan-pills' }, [ tempPillEl, daemonPillEl, guardPillEl, nightPillEl ]),
 						reasonEl
 					])
 				])
@@ -469,6 +509,10 @@ return view.extend({
 		var inpFailDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
 		var inpFailCount = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '1', 'max': '20' });
 		var inpStopDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
+		var swNight = makeSwitch(false, function(v) { draft.night_quiet_enable = v; markDirty(); renderCurveEditor(); });
+		var inpNightStart = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '23' });
+		var inpNightEnd = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '23' });
+		var inpNightMax = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
 
 		var saveStateText = E('span', { 'style': 'font-size:13px; font-weight:600;' }, '配置与设备同步');
 		var btnDiscard = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '放弃未保存更改');
@@ -501,6 +545,9 @@ return view.extend({
 		bindNumInput(inpFailDuty, 'fail_duty', false);
 		bindNumInput(inpFailCount, 'fail_count', false);
 		bindNumInput(inpStopDuty, 'stop_duty', false);
+		bindNumInput(inpNightStart, 'night_start', false);
+		bindNumInput(inpNightEnd, 'night_end', false);
+		bindNumInput(inpNightMax, 'night_max_duty', true);
 
 		btnLinear.addEventListener('click', function() {
 			draft.curve_mode = 'linear';
@@ -650,6 +697,20 @@ return view.extend({
 								E('div', { 'class': 'zfan-form-desc' }, '退出或停止服务时保持该转速而非 0（默认 64 ≈ 25%）')
 							]),
 							E('div', { 'class': 'zfan-form-ctrl' }, [ inpStopDuty ])
+						]),
+						E('div', { 'class': 'zfan-form-row' }, [
+							E('div', { 'class': 'zfan-form-info' }, [
+								E('div', { 'class': 'zfan-form-title' }, '夜间静音时段限速'),
+								E('div', { 'class': 'zfan-form-desc' }, '指定夜间时段限制自动温控最高转速（超高温守护仍强制全速兜底）')
+							]),
+							E('div', { 'class': 'zfan-form-ctrl' }, [ swNight.node ])
+						]),
+						E('div', { 'class': 'zfan-form-row' }, [
+							E('div', { 'class': 'zfan-form-info' }, [
+								E('div', { 'class': 'zfan-form-title' }, '夜间时段 (起/止小时) 与上限 PWM'),
+								E('div', { 'class': 'zfan-form-desc' }, '如 23 至 7 点，最高 PWM 128（≈50%）')
+							]),
+							E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:210px;' }, [ inpNightStart, inpNightEnd, inpNightMax ])
 						])
 					])
 				])
@@ -1239,6 +1300,47 @@ return view.extend({
 				}, [ '高温守护 ' + draft.temp_crit + '°C' ]));
 			}
 
+			// Night quiet ceiling horizontal line
+			if (draft.night_quiet_enable) {
+				var ny = mapY(clamp(parseInt(draft.night_max_duty, 10) || 0, 0, 255));
+				svg.appendChild(svgEl('line', {
+					'x1': pad.l, 'y1': ny, 'x2': W - pad.r, 'y2': ny,
+					'stroke': '#8b5cf6', 'stroke-width': '1.4', 'stroke-dasharray': '6,4', 'opacity': '0.85'
+				}));
+				svg.appendChild(svgEl('text', {
+					'x': W - pad.r - 4, 'y': Math.max(pad.t + 12, ny - 5), 'text-anchor': 'end',
+					'font-size': '10.5', 'font-weight': '600', 'fill': '#8b5cf6'
+				}, [ '夜间上限 ' + dutyToPct(draft.night_max_duty) + '%' ]));
+			}
+
+			// Secondary thermal source marker (FM350 5G modem vs CPU dual-source visibility)
+			var sensorsList = (status && status.thermal && Array.isArray(status.thermal.sensors)) ? status.thermal.sensors : [];
+			var cpuSens = null, modemSens = null;
+			sensorsList.forEach(function(s) {
+				if (!s || !s.valid || s.temp_c == null) return;
+				var idL = String(s.id || '').toLowerCase();
+				var grp = String(s.group || '').toLowerCase();
+				if (grp === 'modem' || idL.indexOf('modem') >= 0 || idL.indexOf('fm350') >= 0) {
+					if (!modemSens || s.temp_c > modemSens.temp_c) modemSens = s;
+				} else if (!cpuSens || s.temp_c > cpuSens.temp_c) {
+					cpuSens = s;
+				}
+			});
+			var secondarySens = (cpuSens && modemSens)
+				? (status.thermal.dominant_id === modemSens.id ? cpuSens : modemSens)
+				: null;
+			if (secondarySens) {
+				var sx = mapX(secondarySens.temp_c);
+				svg.appendChild(svgEl('line', {
+					'x1': sx, 'y1': pad.t, 'x2': sx, 'y2': pad.t + ph,
+					'stroke': '#14b8a6', 'stroke-width': '1.3', 'stroke-dasharray': '3,3', 'opacity': '0.78'
+				}));
+				svg.appendChild(svgEl('text', {
+					'x': sx + 4, 'y': pad.t + ph - 6, 'text-anchor': sx > W - 120 ? 'end' : 'start',
+					'font-size': '10.5', 'font-weight': '600', 'fill': '#14b8a6'
+				}, [ (secondarySens === modemSens ? '5G ' : 'CPU ') + Number(secondarySens.temp_c).toFixed(1) + '°C' ]));
+			}
+
 			// Live operating point overlay (dot on curve + non-overlapping top-left pill)
 			var peakT = status && status.thermal ? status.thermal.peak_temp : null;
 			var liveD = status && status.fan ? status.fan.duty : null;
@@ -1600,6 +1702,10 @@ return view.extend({
 			inpFailDuty.value = String(draft.fail_duty ?? 255);
 			inpFailCount.value = String(draft.fail_count ?? 3);
 			inpStopDuty.value = String(draft.stop_duty ?? 64);
+			swNight.input.checked = !!draft.night_quiet_enable;
+			inpNightStart.value = String(draft.night_start ?? 23);
+			inpNightEnd.value = String(draft.night_end ?? 7);
+			inpNightMax.value = String(draft.night_max_duty ?? 128);
 			swEnabled.input.checked = draft.enabled !== false;
 			selDriver.value = draft.driver || 'auto';
 			inpGpio.value = String(draft.fan_gpio ?? 540);
@@ -1682,6 +1788,16 @@ return view.extend({
 				guardPillEl.className = 'zfan-pill is-warn';
 			}
 
+			if (fan.night_quiet_active) {
+				nightPillEl.textContent = '夜间静音 ≤' + dutyToPct(cfg.night_max_duty) + '%';
+				nightPillEl.style.display = '';
+			} else if (cfg.night_quiet_enable) {
+				nightPillEl.textContent = '夜间静音待命 (' + cfg.night_start + ':00-' + cfg.night_end + ':00)';
+				nightPillEl.style.display = '';
+			} else {
+				nightPillEl.style.display = 'none';
+			}
+
 			reasonEl.textContent = fan.reason || '等待温控周期更新…';
 
 			// Quick mode highlight
@@ -1744,8 +1860,10 @@ return view.extend({
 			]).then(function(res) {
 				if (res[1] && Array.isArray(res[1].points))
 					historyData = res[1].points;
-				if (res[0])
+				if (res[0]) {
 					applyStatus(res[0]);
+					writeFanCache(res[0], historyData, logLines);
+				}
 			});
 		}
 
@@ -1753,6 +1871,8 @@ return view.extend({
 
 		renderLogs();
 		applyStatus(status);
+		if (fromCache)
+			refreshNow();
 
 		return E('div', { 'class': 'zfan-page' }, [
 			topbar,

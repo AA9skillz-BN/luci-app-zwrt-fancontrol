@@ -9,6 +9,7 @@ var callHistory = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'history
 var callLogs = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'logs', params: [ 'limit' ], expect: {} });
 var callClearLogs = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'clear_logs', expect: {} });
 var callSetMode = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'set_mode', params: [ 'mode', 'manual_duty' ], expect: {} });
+var callSetOverride = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'set_override', params: [ 'duration', 'duty', 'label' ], expect: {} });
 var callApplyPreset = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'apply_preset', params: [ 'preset' ], expect: {} });
 var callSetConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'set_config', params: [ 'config' ], expect: {} });
 var callSelftest = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'selftest', params: [ 'duration', 'duty' ], expect: {} });
@@ -26,6 +27,13 @@ var QUICK_MODES = [
 	{ id: 'cool', label: '强冷 75%', mode: 'manual', duty: 192 },
 	{ id: 'full', label: '全速 100%', mode: 'manual', duty: 255 },
 	{ id: 'custom', label: '自定义', mode: 'custom', duty: null }
+];
+
+var TEMP_OVERRIDES = [
+	{ id: 'boost15', label: '强冷 15m', duration: 900, duty: 255, kind: 'boost' },
+	{ id: 'boost30', label: '强冷 30m', duration: 1800, duty: 255, kind: 'boost' },
+	{ id: 'quiet30', label: '静音 30m', duration: 1800, duty: 80, kind: 'quiet' },
+	{ id: 'quiet60', label: '静音 60m', duration: 3600, duty: 80, kind: 'quiet' }
 ];
 
 var DEFAULT_PRESETS = {
@@ -100,7 +108,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-fan-css': '1',
-		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.2.0'
+		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.3.0'
 	}));
 }
 
@@ -149,6 +157,13 @@ function fmtUptime(sec) {
 		return h + 'h ' + (m % 60) + 'm';
 	var d = Math.floor(h / 24);
 	return d + 'd ' + (h % 24) + 'h';
+}
+
+function fmtCountdown(sec) {
+	var s = Math.max(0, Math.floor(Number(sec || 0)));
+	var m = Math.floor(s / 60);
+	var r = s % 60;
+	return m > 0 ? (m + 'm ' + (r < 10 ? '0' : '') + r + 's') : (r + 's');
 }
 
 function fmtClock(epoch) {
@@ -354,7 +369,8 @@ return view.extend({
 		var sliderDragging = false;
 		var busyAction = false;
 		var toastTimer = null;
-		var prevSensorTemps = {};
+		var sensorTempHist = {};
+		var lastSensorSampleTs = 0;
 
 		var toastText = E('span', {}, '');
 		var toastClose = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '关闭');
@@ -413,6 +429,7 @@ return view.extend({
 		var tempPillEl = E('span', { 'class': 'zfan-pill' }, '热源 —');
 		var daemonPillEl = E('span', { 'class': 'zfan-pill' }, '状态未知');
 		var guardPillEl = E('span', { 'class': 'zfan-pill' }, '高温守护');
+		var overridePillEl = E('span', { 'class': 'zfan-pill is-hot', 'style': 'display:none;' }, '');
 		var nightPillEl = E('span', { 'class': 'zfan-pill is-brand', 'style': 'display:none;' }, '夜间静音');
 		var reasonEl = E('div', { 'class': 'zfan-reason' }, '正在读取风扇状态…');
 
@@ -473,18 +490,43 @@ return view.extend({
 			applyModeWithSafety('auto', -1);
 		});
 
+		var overrideBtns = {};
+		var overrideStatusEl = E('span', { 'class': 'zfan-override-label' }, '临时定时（不改配置，到期自动恢复）：');
+		var btnCancelOverride = E('button', {
+			'class': 'zfan-btn zfan-btn-danger zfan-btn-sm',
+			'type': 'button',
+			'style': 'display:none;',
+			'data-override-cancel': '1'
+		}, '取消倒计时');
+		btnCancelOverride.addEventListener('click', function() { cancelTempOverride(); });
+
+		var overrideBar = E('div', { 'class': 'zfan-override-bar' }, [
+			overrideStatusEl,
+			E('div', { 'class': 'zfan-override-actions' }, TEMP_OVERRIDES.map(function(ov) {
+				var btn = E('button', {
+					'class': 'zfan-btn zfan-btn-sm zfan-ov-btn',
+					'type': 'button',
+					'data-override-id': ov.id
+				}, (ov.kind === 'boost' ? '⚡ ' : '🌙 ') + ov.label);
+				btn.addEventListener('click', function() { triggerTempOverride(ov); });
+				overrideBtns[ov.id] = btn;
+				return btn;
+			}).concat([ btnCancelOverride ]))
+		]);
+
 		var heroCard = E('div', { 'class': 'zfan-card zfan-hero' }, [
 			E('div', { 'class': 'zfan-hero-main' }, [
 				E('div', { 'class': 'zfan-hero-left' }, [
 					rotorRing,
 					E('div', { 'class': 'zfan-metrics' }, [
 						E('div', { 'class': 'zfan-metric-row' }, [ bigPctEl, pwmSubEl, rpmPillEl ]),
-						E('div', { 'class': 'zfan-pills' }, [ tempPillEl, daemonPillEl, guardPillEl, nightPillEl ]),
+						E('div', { 'class': 'zfan-pills' }, [ tempPillEl, daemonPillEl, guardPillEl, overridePillEl, nightPillEl ]),
 						reasonEl
 					])
 				])
 			]),
 			modeBar,
+			overrideBar,
 			sliderBox
 		]);
 
@@ -1190,6 +1232,46 @@ return view.extend({
 			exec();
 		}
 
+		function triggerTempOverride(ov) {
+			if (busyAction)
+				return;
+			busyAction = true;
+			callSetOverride(ov.duration, ov.duty, ov.label).then(function(r) {
+				busyAction = false;
+				if (!isRpcOk(r)) {
+					showToast((r && r.error) || '启动临时定时调速失败', 'err');
+					return;
+				}
+				showToast('已启动「' + ov.label + '」倒计时（' + dutyToPct(ov.duty) + '%），到期自动恢复原策略', 'ok');
+				if (r.status)
+					applyStatus(r.status);
+				setTimeout(refreshNow, 700);
+			}).catch(function(e) {
+				busyAction = false;
+				showToast('临时调速请求失败：' + e, 'err');
+			});
+		}
+
+		function cancelTempOverride() {
+			if (busyAction)
+				return;
+			busyAction = true;
+			callSetOverride(0, 0, '').then(function(r) {
+				busyAction = false;
+				if (!isRpcOk(r)) {
+					showToast((r && r.error) || '取消临时定时失败', 'err');
+					return;
+				}
+				showToast('已取消临时定时调速，恢复原有温控策略', 'ok');
+				if (r.status)
+					applyStatus(r.status);
+				setTimeout(refreshNow, 700);
+			}).catch(function(e) {
+				busyAction = false;
+				showToast('取消临时调速异常：' + e, 'err');
+			});
+		}
+
 		function saveDraftConfig() {
 			if (busyAction)
 				return;
@@ -1774,8 +1856,11 @@ return view.extend({
 			trendHost.insertBefore(svg, trendTooltip);
 		}
 
-		function renderSensors(thermal) {
+		function renderSensors(thermal, sampleTs) {
 			var list = (thermal && Array.isArray(thermal.sensors)) ? thermal.sensors : [];
+			var isNewSample = !sampleTs || sampleTs !== lastSensorSampleTs;
+			if (sampleTs)
+				lastSensorSampleTs = sampleTs;
 			sensorSummarySub.textContent = '共探测 ' + list.length + ' 路传感器 · ' + (thermal ? (thermal.active_count || 0) : 0) + ' 路参与仲裁';
 			sensorGrid.innerHTML = '';
 
@@ -1790,17 +1875,25 @@ return view.extend({
 					var barColor = lvl === 'is-err' ? 'var(--zf-err)' : (lvl === 'is-hot' ? 'var(--zf-hot)' : (lvl === 'is-warn' ? 'var(--zf-warn)' : 'var(--zf-brand)'));
 					var trendNode = null;
 					if (s.valid && s.temp_c != null) {
-						var prevT = prevSensorTemps[s.id];
-						if (prevT !== undefined) {
-							var diffT = s.temp_c - prevT;
-							if (diffT >= 0.3)
-								trendNode = E('span', { 'class': 'zfan-trend is-up', 'title': '较上轮升温' }, '↑');
-							else if (diffT <= -0.3)
-								trendNode = E('span', { 'class': 'zfan-trend is-down', 'title': '较上轮降温' }, '↓');
-							else
-								trendNode = E('span', { 'class': 'zfan-trend is-flat', 'title': '温度平稳' }, '→');
+						var hist = sensorTempHist[s.id];
+						if (!hist) {
+							hist = [];
+							sensorTempHist[s.id] = hist;
 						}
-						prevSensorTemps[s.id] = s.temp_c;
+						if (isNewSample || hist.length === 0) {
+							hist.push(Number(s.temp_c));
+							if (hist.length > 5)
+								hist.shift();
+						}
+						if (hist.length >= 2) {
+							var diffT = Number(s.temp_c) - hist[0];
+							if (diffT >= 0.4)
+								trendNode = E('span', { 'class': 'zfan-trend is-up', 'title': '近期升温 +' + diffT.toFixed(1) + '°C' }, '↑ +' + diffT.toFixed(1) + '°');
+							else if (diffT <= -0.4)
+								trendNode = E('span', { 'class': 'zfan-trend is-down', 'title': '近期降温 ' + diffT.toFixed(1) + '°C' }, '↓ ' + diffT.toFixed(1) + '°');
+							else
+								trendNode = E('span', { 'class': 'zfan-trend is-flat', 'title': '近期温度平稳' }, '→');
+						}
 					}
 
 					sensorGrid.appendChild(E('div', {
@@ -1960,6 +2053,29 @@ return view.extend({
 				guardPillEl.className = 'zfan-pill is-warn';
 			}
 
+			if (fan.override_active && fan.override_remaining > 0) {
+				var ovLbl = fan.override_label || '临时调速';
+				var ovRemStr = fmtCountdown(fan.override_remaining);
+				overridePillEl.textContent = '⏱ ' + ovLbl + ' · 剩余 ' + ovRemStr;
+				overridePillEl.className = 'zfan-pill ' + ((fan.override_duty != null && fan.override_duty >= 200) ? 'is-hot' : 'is-brand');
+				overridePillEl.style.display = '';
+				overrideBar.classList.add('is-active');
+				overrideStatusEl.textContent = '⏱ ' + ovLbl + '倒计时中 · 剩余 ' + ovRemStr + '（PWM ' + (fan.override_duty != null ? fan.override_duty : '—') + '，到期自动恢复）';
+				btnCancelOverride.style.display = '';
+			} else {
+				overridePillEl.style.display = 'none';
+				overrideBar.classList.remove('is-active');
+				overrideStatusEl.textContent = '临时定时（不改配置，到期自动恢复）：';
+				btnCancelOverride.style.display = 'none';
+			}
+			TEMP_OVERRIDES.forEach(function(ov) {
+				var btn = overrideBtns[ov.id];
+				if (!btn)
+					return;
+				btn.disabled = !st.daemon_running;
+				btn.classList.toggle('zfan-btn-primary', !!(fan.override_active && fan.override_label === ov.label));
+			});
+
 			if (fan.night_quiet_active) {
 				nightPillEl.textContent = '夜间静音 ≤' + dutyToPct(cfg.night_max_duty) + '%';
 				nightPillEl.style.display = '';
@@ -2022,7 +2138,7 @@ return view.extend({
 				renderCurveEditor();
 			}
 
-			renderSensors(thermal);
+			renderSensors(thermal, st.ts);
 			renderTrendChart();
 		}
 

@@ -12,6 +12,7 @@ function usage() {
 		'  mode auto                切换为智能温控模式\n' +
 		'  mode manual <0..255>     切换为手动固定 PWM 占空比\n' +
 		'  preset <silent|balanced|performance>  应用内置温控预设\n' +
+		'  override <boost|quiet|cancel> [分钟]  临时强冷/静音倒计时（到期自动恢复）\n' +
 		'  selftest [秒数]          执行短时满速硬件自检（默认 5 秒）\n' +
 		'  sensors                  列出探测到的全部温度传感器\n' +
 		'  adapters                 列出探测到的全部风扇硬件接口\n' +
@@ -91,6 +92,26 @@ if (cmd == 'preset') {
 	core.signal_daemon_wake();
 	print(sprintf('已应用预设「%s」\n', p.name));
 	exit(0);
+}
+
+if (cmd == 'override') {
+	let sub = ARGV[1] || '';
+	if (sub == 'cancel' || sub == 'off' || sub == 'clear') {
+		core.clear_temp_override(false);
+		print('已取消临时定时调速，恢复原有温控策略\n');
+		exit(0);
+	}
+	if (sub == 'boost' || sub == 'quiet') {
+		let mins = core.clamp(core.parse_int(ARGV[2], sub == 'boost' ? 15 : 30), 1, 120);
+		let duty = sub == 'boost' ? 255 : 80;
+		let label = (sub == 'boost' ? '强冷 ' : '静音 ') + mins + 'm';
+		let ov = core.set_temp_override(mins * 60, duty, label);
+		print(sprintf('已启动 %s 倒计时 (PWM %d / %d%%)，到期自动恢复\n',
+			ov.label, ov.duty, core.duty_to_pct(ov.duty)));
+		exit(0);
+	}
+	usage();
+	exit(1);
 }
 
 if (cmd == 'selftest') {

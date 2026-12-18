@@ -53,7 +53,8 @@ const rpcResponses = {
 	},
 	history: { points: [ [ 1700000000, 620, 128, null ], [ 1700000010, 650, 160, null ] ] },
 	logs: { lines: [ '12-06 23:40:00 [INF] zwrt-fand v1.0.0 启动' ] },
-	set_mode: { ok: true, mode: 'manual', manual_duty: 64 }
+	set_mode: { ok: true, mode: 'manual', manual_duty: 64 },
+	set_override: { ok: true, active: true, duty: 255, label: '强冷 15m', duration: 900, remaining_sec: 900 }
 };
 
 const rpcCalls = [];
@@ -247,6 +248,16 @@ assert(linear.line.includes('M 20.0 64.0 L 35.0 64.0 L 50.0 128.0 L 68.0 192.0 L
 	await new Promise(function(r) { setTimeout(r, 20); });
 	assert.strictEqual(modalEvents.length, 1, '0% stop must prompt ui.showModal confirmation');
 	assert.strictEqual(rpcCalls.length, callsBeforeStop, '0% stop must not execute before user confirms');
+
+	// Verify clicking temporary Boost 15m button calls set_override(900, 255, '强冷 15m')
+	const boostBtn = findAll(root, function(n) { return n.attrs && n.attrs['data-override-id'] === 'boost15'; })[0];
+	assert(boostBtn, 'temporary boost 15m button must exist');
+	const beforeOv = rpcCalls.length;
+	boostBtn.dispatch('click');
+	await new Promise(function(r) { setTimeout(r, 20); });
+	const ovCall = rpcCalls.slice(beforeOv).find(function(c) { return c.method === 'set_override'; });
+	assert(ovCall && ovCall.args[0] === 900 && ovCall.args[1] === 255 && ovCall.args[2] === '强冷 15m',
+		'boost15 button must call set_override(900, 255, 强冷 15m)');
 
 	// Verify no fabricated RPM shown when rpm === null
 	const allText = findAll(root, function() { return true; }).map(function(n) { return n.textContent || ''; }).join(' ');

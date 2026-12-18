@@ -43,13 +43,14 @@ class PackageContractTests(unittest.TestCase):
         entry = acl["luci-app-zwrt-fancontrol"]
         for m in ("status", "history", "logs", "export_config"):
             self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_fancontrol"])
-        for m in ("set_mode", "set_config", "apply_preset", "selftest", "service_action", "import_config", "reset_defaults", "clear_logs"):
+        for m in ("set_mode", "set_override", "set_config", "apply_preset", "selftest", "service_action", "import_config", "reset_defaults", "clear_logs"):
             self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_fancontrol"])
         self.assertIn("zwrt_fancontrol", entry["write"]["uci"])
 
         # Main package is universal (PKGARCH:=all) and does NOT hard-depend on kmod-airpi-gpio-fan
         mk = (PKG / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-fancontrol", mk)
+        self.assertIn("PKG_VERSION:=1.3.0", mk)
         self.assertIn("PKGARCH:=all", mk)
         depends_lines = [ln for ln in mk.splitlines() if "DEPENDS:=" in ln]
         self.assertTrue(depends_lines)
@@ -75,6 +76,19 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("DEPENDS:=@TARGET_mediatek_filogic", kmod_mk)
         self.assertTrue((KMOD / "src/airpi-gpio-fan.c").is_file())
         self.assertTrue((KMOD / "src/Makefile").is_file())
+
+    def test_ucode_no_nul_regex_literals(self):
+        """Newer ImmortalWrt ucode rejects NUL bytes inside regex literals (e.g. /\\x00/g)."""
+        uc_files = [
+            PKG / "root/usr/share/ucode/zwrt_fan/core.uc",
+            PKG / "root/usr/share/rpcd/ucode/zwrt-fancontrol.uc",
+            PKG / "root/usr/bin/zwrt-fand",
+            PKG / "root/usr/bin/zwrt-fanctl",
+        ]
+        for path in uc_files:
+            with self.subTest(ucode_file=path.name):
+                src = path.read_text(encoding="utf-8")
+                self.assertNotRegex(src, r"/[^/\n]*\\x00[^/\n]*/", f"{path.name} must not use NUL byte inside regex literal")
 
     def test_default_uci_preserves_ap3000m_tuned_baseline(self):
         cfg = (PKG / "root/etc/config/zwrt_fancontrol").read_text(encoding="utf-8")
@@ -372,6 +386,29 @@ assert(core.validate_config_patch({ temp_ema_alpha: 150 }, core.default_config()
 assert(core.validate_config_patch({ modem_temp_offset: -30 }, core.default_config()).ok == false);
 assert(core.validate_config_patch({ agg_mode: 'bogus' }, core.default_config()).ok == false);
 assert(core.validate_config_patch({ ramp_step: 24, temp_ema_alpha: 50, modem_temp_offset: -8, agg_mode: 'avg' }, core.default_config()).ok == true);
+
+// 11. v1.3.0: Temporary Boost / Quiet countdown override (respects Critical Thermal Guard & auto-expires)
+let ov_cfg = core.default_config();
+let ov_ctrl = { last_duty: 128, last_written_duty: 128, last_change_ts: 1000, band_idx: null, fail_streak: 0, crit_latched: false, override_until: 0, override_duty: 255, override_label: '' };
+let ov_set = core.set_temp_override(900, 255, '强冷 15m');
+assert(ov_set.active == true && ov_set.duty == 255 && ov_set.duration == 900);
+let ov_read = core.read_temp_override(ov_set.until - 300);
+assert(ov_read != null && ov_read.expired == false && ov_read.remaining_sec == 300 && ov_read.label == '强冷 15m');
+ov_ctrl.override_until = 2900;
+ov_ctrl.override_duty = 80;
+ov_ctrl.override_label = '静音 30m';
+// Quiet override caps speed to 80 even at 70°C
+let ov_q = core.compute_control(ov_cfg, { peak_temp: 70.0, raw_peak_temp: 70.0 }, ov_ctrl, 2000);
+assert(ov_q.override_active == true && ov_q.mode_effective == 'override' && ov_q.target_duty == 80 && ov_q.override_remaining == 900);
+// Critical overheat 96°C MUST STILL override Temporary Quiet and force 255!
+let ov_crit = core.compute_control(ov_cfg, { peak_temp: 96.0, raw_peak_temp: 96.0 }, ov_ctrl, 2005);
+assert(ov_crit.crit_active == true && ov_crit.target_duty == 255);
+ov_ctrl.crit_latched = false;
+// After override expires (ts >= override_until), seamlessly resumes auto curve without UCI writes!
+let ov_exp = core.compute_control(ov_cfg, { peak_temp: 68.0, raw_peak_temp: 68.0 }, ov_ctrl, 2905);
+assert(ov_exp.override_active == false && ov_exp.mode_effective == 'auto' && ov_exp.target_duty == 192);
+core.clear_temp_override(true);
+assert(core.read_temp_override() == null);
 
 print('ucode core engine verified\n');
 '''

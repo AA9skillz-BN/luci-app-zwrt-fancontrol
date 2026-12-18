@@ -84,6 +84,7 @@ return {
 				}
 
 				core.save_config(cfg);
+				core.clear_temp_override(true);
 				core.signal_daemon_wake();
 				apply_immediate_if_stopped(cfg);
 
@@ -113,11 +114,46 @@ return {
 				cfg.min_hold = p.min_hold;
 				cfg.kickstart_enable = p.kickstart_enable;
 				core.save_config(cfg);
+				core.clear_temp_override(true);
 				core.signal_daemon_wake();
 
 				return {
 					ok: true,
 					preset: p.id,
+					status: core.build_status()
+				};
+			}
+		},
+
+		set_override: {
+			args: { duration: 0, duty: 255, label: '' },
+			call: function(req) {
+				let dur = core.parse_int(req.args.duration, 0);
+				if (dur <= 0) {
+					core.clear_temp_override(false);
+					return {
+						ok: true,
+						active: false,
+						status: core.build_status()
+					};
+				}
+				let st = core.read_state();
+				if (!core.is_daemon_alive(st, time()))
+					return { ok: false, error: '温控守护进程未运行，请先启动服务后再使用临时定时调速' };
+
+				let duty = core.parse_int(req.args.duty, null);
+				if (duty == null || duty < 0 || duty > 255)
+					return { ok: false, error: '临时占空比须在 0..255 之间' };
+
+				let ov = core.set_temp_override(dur, duty, req.args.label || '');
+				return {
+					ok: true,
+					active: ov.active,
+					duty: ov.duty,
+					label: ov.label,
+					duration: ov.duration,
+					until: ov.until,
+					remaining_sec: ov.remaining_sec,
 					status: core.build_status()
 				};
 			}

@@ -1177,6 +1177,45 @@ html[data-density="compact"] .zfan-matrix-row { padding: 7px 10px; }
 	}
 }
 
+/* v1.3.0: Temporary Boost / Quiet Countdown Override Bar & Delta Trend */
+.zfan-override-bar {
+	position: relative;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	padding: 9px 13px;
+	border-radius: 12px;
+	background: var(--zf-sub);
+	border: 1px dashed var(--zf-line);
+	transition: border-color .18s ease, background-color .18s ease;
+}
+.zfan-override-bar.is-active {
+	border-style: solid;
+	border-color: color-mix(in srgb, var(--zf-brand) 48%, transparent);
+	background: color-mix(in srgb, var(--zf-brand) 9%, var(--zf-sub));
+}
+.zfan-override-label {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--zf-muted);
+	font-variant-numeric: tabular-nums;
+}
+.zfan-override-bar.is-active .zfan-override-label {
+	color: var(--zf-fg);
+}
+.zfan-override-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+.zfan-trend {
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.zfan-rotor-svg,
 	.zfan-rotor-ring.is-spinning::after {

@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -1232,6 +1232,10 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		fail_safe_active: false,
 		selftest_active: false,
 		selftest_remaining: 0,
+		override_active: false,
+		override_remaining: 0,
+		override_label: '',
+		override_duty: null,
 		need_kickstart: false,
 		night_quiet_active: false,
 		ramping: false,
@@ -1278,7 +1282,29 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		ctrl.crit_latched = false;
 	}
 
-	// 3. Manual mode
+	// 3. Temporary Boost / Quiet countdown override (never overrides Critical Thermal Guard above)
+	if (ctrl.override_until && ts < ctrl.override_until) {
+		ctrl.fail_streak = 0;
+		let ov_duty = clamp(parse_int(ctrl.override_duty, 255), 0, 255);
+		let rem = ctrl.override_until - ts;
+		let rem_str = rem >= 60 ? sprintf('%dm %02ds', int(rem / 60), rem % 60) : sprintf('%ds', rem);
+		let lbl = (ctrl.override_label && length(ctrl.override_label) > 0) ? ctrl.override_label : '临时调速';
+		out.target_duty = ov_duty;
+		out.mode_effective = 'override';
+		out.override_active = true;
+		out.override_remaining = rem;
+		out.override_label = lbl;
+		out.override_duty = ov_duty;
+		out.reason = sprintf('%s倒计时中 · %d%%（剩余 %s，到期自动恢复）',
+			lbl, duty_to_pct(ov_duty), rem_str);
+		if (cfg.kickstart_enable && ctrl.last_written_duty === 0 && ov_duty > 0 && ov_duty < cfg.kickstart_duty)
+			out.need_kickstart = true;
+		ctrl.last_duty = ov_duty;
+		ctrl.last_change_ts = ts;
+		return out;
+	}
+
+	// 4. Manual mode
 	if (cfg.mode == 'manual') {
 		ctrl.fail_streak = 0;
 		let prev = ctrl.last_written_duty;
@@ -1521,6 +1547,61 @@ export function clear_selftest_req() {
 	unlink(run_dir() + '/selftest.json');
 }
 
+export function set_temp_override(duration_sec, duty, label) {
+	ensure_run_dir();
+	let sec = parse_int(duration_sec, 0);
+	if (sec <= 0) {
+		clear_temp_override(false);
+		return { active: false, duty: null, label: '', duration: 0, until: 0, remaining_sec: 0 };
+	}
+	sec = clamp(sec, 60, 7200);
+	let d = clamp(parse_int(duty, 255), 0, 255);
+	let lbl = trim('' + (label || (d >= 200 ? '临时强冷' : (d <= 96 ? '临时静音' : '临时定速'))));
+	if (length(lbl) > 32)
+		lbl = substr(lbl, 0, 32);
+	let now = time();
+	let payload = {
+		until: now + sec,
+		duty: d,
+		duration: sec,
+		label: lbl
+	};
+	atomic_write(run_dir() + '/override.json', sprintf('%J\n', payload));
+	signal_daemon_wake();
+	return {
+		active: true,
+		duty: d,
+		label: lbl,
+		duration: sec,
+		until: payload.until,
+		remaining_sec: sec
+	};
+}
+
+export function read_temp_override(now) {
+	let ts = now || time();
+	let ov = parse_json_safe(readfile(run_dir() + '/override.json'), null);
+	if (!ov || !ov.until || ov.duty == null)
+		return null;
+	if (ts >= ov.until)
+		return { expired: true, until: ov.until };
+	return {
+		expired: false,
+		active: true,
+		duty: clamp(parse_int(ov.duty, 255), 0, 255),
+		label: ov.label || '临时调速',
+		duration: parse_int(ov.duration, 0),
+		until: ov.until,
+		remaining_sec: ov.until - ts
+	};
+}
+
+export function clear_temp_override(silent) {
+	unlink(run_dir() + '/override.json');
+	if (!silent)
+		signal_daemon_wake();
+}
+
 export function build_status(c_override) {
 	let now = time();
 	let cfg = load_config(c_override);
@@ -1555,6 +1636,12 @@ export function build_status(c_override) {
 	let cur_pct = duty_to_pct(cur_duty);
 	let selftest_req = read_selftest_req();
 	let st_rem = (selftest_req && selftest_req.until > now) ? (selftest_req.until - now) : 0;
+	let ov_req = read_temp_override(now);
+	let ov_active = !!(ov_req && !ov_req.expired && ov_req.active);
+	let ov_rem = ov_active ? ov_req.remaining_sec : 0;
+	let crit_now = daemon_running && st ? !!st.crit_active : false;
+	let ov_effective = ov_active && !crit_now && st_rem == 0;
+	let ov_rem_str = ov_rem >= 60 ? sprintf('%dm %02ds', int(ov_rem / 60), ov_rem % 60) : sprintf('%ds', ov_rem);
 
 	return {
 		version: VERSION,
@@ -1576,11 +1663,13 @@ export function build_status(c_override) {
 			rpm: live_hw.rpm,
 			pwm_enable: live_hw.pwm_enable,
 			readback_ok: st ? (st.readback_ok !== false) : true,
-			mode_effective: st_rem > 0 ? 'selftest' : (daemon_running && st ? st.mode_effective : cfg.mode),
+			mode_effective: st_rem > 0 ? 'selftest' : (ov_effective ? 'override' : (daemon_running && st ? st.mode_effective : cfg.mode)),
 			reason: st_rem > 0
 				? sprintf('硬件满速自检中（剩余 %ds）', st_rem)
-				: (daemon_running && st ? (st.reason || '') : (cfg.enabled ? '守护进程未运行，显示实时硬件读数' : '温控服务已禁用')),
-			crit_active: daemon_running && st ? !!st.crit_active : false,
+				: (ov_effective
+					? sprintf('%s倒计时中 · %d%%（剩余 %s，到期自动恢复）', ov_req.label, duty_to_pct(ov_req.duty), ov_rem_str)
+					: (daemon_running && st ? (st.reason || '') : (cfg.enabled ? '守护进程未运行，显示实时硬件读数' : '温控服务已禁用'))),
+			crit_active: crit_now,
 			fail_safe_active: daemon_running && st ? !!st.fail_safe_active : false,
 			kickstart_active: daemon_running && st ? !!st.kickstart_active : false,
 			night_quiet_active: daemon_running && st ? !!st.night_quiet_active : false,
@@ -1588,7 +1677,11 @@ export function build_status(c_override) {
 			stall_detected: daemon_running && st ? !!st.stall_detected : false,
 			ema_temp: daemon_running && st ? st.ema_temp : null,
 			hold_remaining: daemon_running && st ? (st.hold_remaining || 0) : 0,
-			selftest_remaining: st_rem
+			selftest_remaining: st_rem,
+			override_active: ov_effective,
+			override_remaining: ov_rem,
+			override_duty: ov_active ? ov_req.duty : null,
+			override_label: ov_active ? ov_req.label : ''
 		},
 		thermal: sensors_summary
 	};

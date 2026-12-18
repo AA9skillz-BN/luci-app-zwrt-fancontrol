@@ -47,7 +47,10 @@ let ctrl = {
 	stall_streak: 0,
 	stall_recover_ts: 0,
 	selftest_until: 0,
-	selftest_duty: 255
+	selftest_duty: 255,
+	override_until: 0,
+	override_duty: 255,
+	override_label: ''
 };
 
 let init_cfg = core.load_config();
@@ -80,6 +83,27 @@ while (running) {
 			}
 			core.clear_selftest_req();
 		}
+	}
+
+	// Check active or expired temporary Boost / Quiet countdown override
+	let ov_req = core.read_temp_override(now);
+	if (ov_req && !ov_req.expired) {
+		if (ctrl.override_until != ov_req.until || ctrl.override_duty != ov_req.duty || ctrl.override_label != ov_req.label) {
+			ctrl.override_until = ov_req.until;
+			ctrl.override_duty = ov_req.duty;
+			ctrl.override_label = ov_req.label;
+			forced = true;
+		}
+	} else {
+		if (ctrl.override_until > 0) {
+			ctrl.override_until = 0;
+			ctrl.override_label = '';
+			ctrl.last_change_ts = 0;
+			ctrl.band_idx = null;
+			forced = true;
+		}
+		if (ov_req && ov_req.expired)
+			core.clear_temp_override(true);
 	}
 
 	let cfg = core.load_config();
@@ -223,6 +247,10 @@ while (running) {
 			stall_detected: stall_detected,
 			ema_temp: decision.ema_temp,
 			hold_remaining: decision.hold_remaining,
+			override_active: !!decision.override_active,
+			override_remaining: decision.override_remaining || 0,
+			override_duty: decision.override_duty ?? null,
+			override_label: decision.override_label || '',
 			peak_temp: sensors.peak_temp,
 			dominant_id: sensors.dominant_id,
 			dominant_name: sensors.dominant_name,

@@ -18,6 +18,7 @@
 			"ubus": {
 				"luci.zwrt_fancontrol": [
 					"set_mode",
+					"set_override",
 					"set_config",
 					"apply_preset",
 					"selftest",

@@ -297,6 +297,20 @@ function parse_disabled_sensors(raw) {
 	return out;
 }
 
+function is_valid_webhook_url(u) {
+	if (type(u) != 'string' || length(u) < 10 || length(u) > 512)
+		return false;
+	if (substr(u, 0, 7) != 'http://' && substr(u, 0, 8) != 'https://')
+		return false;
+	if (index(u, ' ') >= 0 || index(u, '\t') >= 0 || index(u, '\r') >= 0 || index(u, '\n') >= 0)
+		return false;
+	return true;
+}
+
+function has_crlf(s) {
+	return index(s, '\n') >= 0 || index(s, '\r') >= 0;
+}
+
 export function load_config(c_override) {
 	let cfg = default_config();
 	let c = c_override;
@@ -398,10 +412,10 @@ export function load_config(c_override) {
 	if (wt == 'custom' || wt == 'feishu' || wt == 'wecom' || wt == 'telegram' || wt == 'bark')
 		cfg.webhook_type = wt;
 	let wu = trim('' + (get('webhook_url') ?? ''));
-	if (length(wu) == 0 || (length(wu) <= 512 && match(wu, /^https?:\/\/[^\s]+$/)))
+	if (length(wu) == 0 || is_valid_webhook_url(wu))
 		cfg.webhook_url = wu;
 	let ws = trim('' + (get('webhook_secret') ?? ''));
-	if (length(ws) <= 256 && !match(ws, /[\r\n]/))
+	if (length(ws) <= 256 && !has_crlf(ws))
 		cfg.webhook_secret = ws;
 	cfg.log_level = clamp(parse_int(get('log_level'), cfg.log_level), 0, 3);
 	return cfg;
@@ -509,14 +523,14 @@ export function validate_config_patch(patch, base) {
 
 	if ('webhook_url' in patch) {
 		let wu = trim('' + (patch.webhook_url ?? ''));
-		if (length(wu) > 0 && (length(wu) > 512 || !match(wu, /^https?:\/\/[^\s]+$/)))
+		if (length(wu) > 0 && !is_valid_webhook_url(wu))
 			return { ok: false, error: 'Webhook URL 须以 http:// 或 https:// 开头且不含空白字符' };
 		cfg.webhook_url = wu;
 	}
 
 	if ('webhook_secret' in patch) {
 		let ws = trim('' + (patch.webhook_secret ?? ''));
-		if (length(ws) > 256 || match(ws, /[\r\n]/))
+		if (length(ws) > 256 || has_crlf(ws))
 			return { ok: false, error: 'Webhook 密钥长度不能超过 256 且不能包含换行符' };
 		cfg.webhook_secret = ws;
 	}
@@ -1663,7 +1677,7 @@ export function resolve_webhook_cfg(cfg, c_override) {
 		if (c) {
 			try {
 				let fu = trim('' + (c.get('fm350', 'main', 'webhook_url') ?? ''));
-				if (length(fu) > 0 && length(fu) <= 512 && match(fu, /^https?:\/\/[^\s]+$/)) {
+				if (is_valid_webhook_url(fu)) {
 					let ft = trim('' + (c.get('fm350', 'main', 'webhook_type') ?? 'custom'));
 					if (ft != 'feishu' && ft != 'wecom' && ft != 'telegram' && ft != 'bark')
 						ft = 'custom';

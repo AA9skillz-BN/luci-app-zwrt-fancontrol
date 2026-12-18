@@ -159,7 +159,7 @@ function read_trim(path) {
 	let raw = readfile(path);
 	if (raw == null)
 		return null;
-	return trim(replace(raw, /\x00/g, ''));
+	return trim(replace(raw, "\x00", ""));
 }
 
 function atomic_write(path, content) {

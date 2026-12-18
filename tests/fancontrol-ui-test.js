@@ -36,7 +36,13 @@ const rpcResponses = {
 			poll_interval: 5, hysteresis: 4, min_hold: 60,
 			kickstart_enable: true, kickstart_duty: 200, kickstart_sec: 2,
 			temp_crit: 95, crit_guard: true, fail_duty: 255, fail_count: 3, stop_duty: 64,
-			modem_enable: true, slow_interval: 30, disabled_sensors: [], log_level: 1
+			modem_enable: true, slow_interval: 30, disabled_sensors: [], log_level: 1,
+			webhook_enable: true, webhook_reuse_fm350: true, webhook_type: 'feishu', webhook_url: '', webhook_secret: '', webhook_secret_set: false
+		},
+		webhook_resolved: { ready: true, source: 'fm350', type: 'feishu' },
+		daily_stats: {
+			day: '2026-12-18', samples: 42, peak_temp: 71.2, peak_ts: 1700000120, peak_sensor: 'Wi-Fi 5G',
+			avg_duty_pct: 54, crit_events: 0, stall_events: 0
 		},
 		active_adapter: { id: 'hwmon:hwmon2:pwm1', type: 'hwmon', type_label: 'hwmon 硬件 PWM', name: 'pwmfan (pwm1)', path: '/sys/class/hwmon/hwmon2/pwm1', writable: true, rpm_path: null },
 		adapters: [],
@@ -54,7 +60,8 @@ const rpcResponses = {
 	history: { points: [ [ 1700000000, 620, 128, null ], [ 1700000010, 650, 160, null ] ] },
 	logs: { lines: [ '12-06 23:40:00 [INF] zwrt-fand v1.0.0 启动' ] },
 	set_mode: { ok: true, mode: 'manual', manual_duty: 64 },
-	set_override: { ok: true, active: true, duty: 255, label: '强冷 15m', duration: 900, remaining_sec: 900 }
+	set_override: { ok: true, active: true, duty: 255, label: '强冷 15m', duration: 900, remaining_sec: 900 },
+	test_webhook: { ok: true, source: 'fm350', type: 'feishu' }
 };
 
 const rpcCalls = [];
@@ -258,6 +265,21 @@ assert(linear.line.includes('M 20.0 64.0 L 35.0 64.0 L 50.0 128.0 L 68.0 192.0 L
 	const ovCall = rpcCalls.slice(beforeOv).find(function(c) { return c.method === 'set_override'; });
 	assert(ovCall && ovCall.args[0] === 900 && ovCall.args[1] === 255 && ovCall.args[2] === '强冷 15m',
 		'boost15 button must call set_override(900, 255, 强冷 15m)');
+
+	// Verify 24h daily thermal summary strip renders peak & avg duty
+	const dailyNode = findAll(root, function(n) { return n.attrs && n.attrs['data-daily-stats'] === '1'; })[0];
+	assert(dailyNode, '24h daily thermal stats strip must exist');
+	const dailyText = findAll(dailyNode, function() { return true; }).map(function(n) { return n.textContent || ''; }).join(' ');
+	assert(dailyText.includes('71.2°C') && dailyText.includes('54%'), 'daily stats strip must render peak temp and avg duty, got: ' + dailyText);
+
+	// Verify clicking test webhook button calls test_webhook RPC
+	const whTestBtn = findAll(root, function(n) { return n.attrs && n.attrs['data-wh-test'] === '1'; })[0];
+	assert(whTestBtn, 'test webhook button must exist');
+	const beforeWh = rpcCalls.length;
+	whTestBtn.dispatch('click');
+	await new Promise(function(r) { setTimeout(r, 20); });
+	const whCall = rpcCalls.slice(beforeWh).find(function(c) { return c.method === 'test_webhook'; });
+	assert(whCall, 'clicking test webhook button must invoke test_webhook RPC');
 
 	// Verify no fabricated RPM shown when rpm === null
 	const allText = findAll(root, function() { return true; }).map(function(n) { return n.textContent || ''; }).join(' ');

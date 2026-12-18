@@ -17,6 +17,7 @@ var callServiceAction = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 's
 var callExportConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'export_config', expect: {} });
 var callImportConfig = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'import_config', params: [ 'config' ], expect: {} });
 var callResetDefaults = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'reset_defaults', expect: {} });
+var callTestWebhook = rpc.declare({ object: 'luci.zwrt_fancontrol', method: 'test_webhook', expect: {} });
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -108,7 +109,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-fan-css': '1',
-		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.3.0'
+		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.4.0'
 	}));
 }
 
@@ -364,6 +365,7 @@ return view.extend({
 		var activeTab = 'cockpit';
 		var draft = cloneConfig(status.config || {});
 		var draftDirty = false;
+		var webhookSecretDirty = false;
 		var sliderOpen = (status.config && status.config.mode === 'manual');
 		var sliderDuty = (status.config && status.config.manual_duty != null) ? Number(status.config.manual_duty) : 128;
 		var sliderDragging = false;
@@ -546,8 +548,43 @@ return view.extend({
 		var kpiAvgEl = E('div', { 'class': 'zfan-kpi-val' }, '—');
 		var kpiDutyEl = E('div', { 'class': 'zfan-kpi-val' }, '—');
 		var kpiSpanEl = E('div', { 'class': 'zfan-kpi-val' }, '—');
+		var dailyPeakEl = E('div', { 'class': 'zfan-daily-val' }, '—');
+		var dailyPeakSubEl = E('div', { 'class': 'zfan-daily-sub' }, '等待采集');
+		var dailyAvgDutyEl = E('div', { 'class': 'zfan-daily-val' }, '—');
+		var dailyCritEl = E('div', { 'class': 'zfan-daily-val' }, '0 次');
+		var dailyStallEl = E('div', { 'class': 'zfan-daily-val' }, '0 次');
+		var dailyDayPill = E('span', { 'class': 'zfan-pill' }, '今日 24h 内存统计');
 		var trendTooltip = E('div', { 'class': 'zfan-tooltip' });
 		var trendHost = E('div', { 'class': 'zfan-chart-wrap' }, [ trendTooltip ]);
+
+		var dailyStrip = E('div', { 'class': 'zfan-daily-box', 'data-daily-stats': '1' }, [
+			E('div', { 'class': 'zfan-daily-head' }, [
+				E('span', { 'class': 'zfan-daily-title' }, '今日热态摘要（零闪存写入）'),
+				dailyDayPill
+			]),
+			E('div', { 'class': 'zfan-daily-grid' }, [
+				E('div', { 'class': 'zfan-daily-cell' }, [
+					E('div', { 'class': 'zfan-kpi-lbl' }, '今日最高温度'),
+					dailyPeakEl,
+					dailyPeakSubEl
+				]),
+				E('div', { 'class': 'zfan-daily-cell' }, [
+					E('div', { 'class': 'zfan-kpi-lbl' }, '今日平均转速'),
+					dailyAvgDutyEl,
+					E('div', { 'class': 'zfan-daily-sub' }, '全天累计加权占比')
+				]),
+				E('div', { 'class': 'zfan-daily-cell' }, [
+					E('div', { 'class': 'zfan-kpi-lbl' }, '高温守护触发'),
+					dailyCritEl,
+					E('div', { 'class': 'zfan-daily-sub' }, '达到临界强制全速')
+				]),
+				E('div', { 'class': 'zfan-daily-cell' }, [
+					E('div', { 'class': 'zfan-kpi-lbl' }, '疑似堵转告警'),
+					dailyStallEl,
+					E('div', { 'class': 'zfan-daily-sub' }, 'PWM 输出但测速读数为零')
+				])
+			])
+		]);
 
 		var trendCard = E('div', { 'class': 'zfan-card' }, [
 			E('div', { 'class': 'zfan-sec-head' }, [
@@ -563,7 +600,8 @@ return view.extend({
 				E('div', { 'class': 'zfan-kpi' }, [ E('div', { 'class': 'zfan-kpi-lbl' }, '当前占空比'), kpiDutyEl ]),
 				E('div', { 'class': 'zfan-kpi' }, [ E('div', { 'class': 'zfan-kpi-lbl' }, '历史跨度'), kpiSpanEl ])
 			]),
-			trendHost
+			trendHost,
+			dailyStrip
 		]);
 
 		var cockpitPane = E('div', { 'style': 'display:flex; flex-direction:column; gap:16px;' }, [
@@ -693,6 +731,7 @@ return view.extend({
 		btnDiscard.addEventListener('click', function() {
 			draft = cloneConfig(status.config || {});
 			draftDirty = false;
+			webhookSecretDirty = false;
 			syncDraftToControls();
 			showToast('已放弃未保存的编辑内容', 'ok');
 		});
@@ -943,6 +982,69 @@ return view.extend({
 		selAggMode.addEventListener('change', function() { draft.agg_mode = selAggMode.value; markDirty(); });
 		var sensorMatrix = E('div', { 'class': 'zfan-matrix' });
 
+		// Webhook Alert Controls (v1.4.0)
+		var whStatusPill = E('span', { 'class': 'zfan-pill' }, '未配置通道');
+		var swWhEnable = makeSwitch(false, function(v) { draft.webhook_enable = v; markDirty(); });
+		var swWhReuse = makeSwitch(true, function(v) { draft.webhook_reuse_fm350 = v; markDirty(); });
+		var selWhType = E('select', { 'class': 'zfan-select' }, [
+			E('option', { 'value': 'custom' }, '自定义 JSON Webhook'),
+			E('option', { 'value': 'feishu' }, '飞书机器人 (Feishu)'),
+			E('option', { 'value': 'wecom' }, '企业微信机器人 (WeCom)'),
+			E('option', { 'value': 'telegram' }, 'Telegram Bot'),
+			E('option', { 'value': 'bark' }, 'Bark (iOS 推送)')
+		]);
+		var inpWhUrl = E('input', {
+			'class': 'zfan-input',
+			'type': 'text',
+			'placeholder': 'https://...（留空且开启复用时自动读取 FM350 Webhook）'
+		});
+		var inpWhSecret = E('input', {
+			'class': 'zfan-input',
+			'type': 'password',
+			'placeholder': '可选 · Custom Bearer 密钥或 Telegram Chat ID'
+		});
+		var btnClearWhSecret = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '清空密钥');
+		var btnTestWh = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button', 'data-wh-test': '1' }, '发送测试告警');
+		var btnSaveWh = E('button', { 'class': 'zfan-btn zfan-btn-primary zfan-btn-sm', 'type': 'button' }, '保存告警设置');
+
+		selWhType.addEventListener('change', function() { draft.webhook_type = selWhType.value; markDirty(); });
+		inpWhUrl.addEventListener('input', function() { draft.webhook_url = inpWhUrl.value.trim(); markDirty(); });
+		inpWhSecret.addEventListener('input', function() {
+			draft.webhook_secret = inpWhSecret.value;
+			webhookSecretDirty = true;
+			markDirty();
+		});
+		btnClearWhSecret.addEventListener('click', function() {
+			draft.webhook_secret = '';
+			draft.webhook_secret_set = false;
+			inpWhSecret.value = '';
+			inpWhSecret.setAttribute('placeholder', '可选 · Custom Bearer 密钥或 Telegram Chat ID');
+			webhookSecretDirty = true;
+			markDirty();
+			showToast('保存后将清空已存 Webhook 密钥', 'warn');
+		});
+		btnSaveWh.addEventListener('click', saveDraftConfig);
+		btnTestWh.addEventListener('click', function() {
+			if (busyAction)
+				return;
+			busyAction = true;
+			btnTestWh.disabled = true;
+			callTestWebhook().then(function(r) {
+				busyAction = false;
+				btnTestWh.disabled = false;
+				if (!isRpcOk(r)) {
+					showToast((r && r.error) || '测试告警推送失败（请先保存配置并检查地址）', 'err');
+					return;
+				}
+				var srcLbl = r.source === 'fm350' ? '复用 FM350' : '独立配置';
+				showToast('测试告警推送成功（' + srcLbl + ' · ' + (r.type || 'custom') + '）', 'ok');
+			}).catch(function(e) {
+				busyAction = false;
+				btnTestWh.disabled = false;
+				showToast('测试告警请求异常：' + e, 'err');
+			});
+		});
+
 		var selLogLevel = E('select', { 'class': 'zfan-select', 'style': 'width:150px;' }, [
 			E('option', { 'value': '0' }, '0 · 关闭日志'),
 			E('option', { 'value': '1' }, '1 · 仅错误（推荐）'),
@@ -1126,6 +1228,52 @@ return view.extend({
 			]),
 			E('div', { 'class': 'zfan-card' }, [
 				E('div', { 'class': 'zfan-sec-head' }, [
+					E('div', { 'style': 'display:flex; align-items:center; gap:8px; flex-wrap:wrap;' }, [
+						E('h3', { 'class': 'zfan-sec-title' }, '异常告警 Webhook 推送'),
+						whStatusPill
+					]),
+					E('div', { 'class': 'zfan-actions' }, [ btnTestWh, btnSaveWh ])
+				]),
+				E('div', { 'class': 'zfan-form-list' }, [
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '启用高温守护 / 堵转异常推送'),
+							E('div', { 'class': 'zfan-form-desc' }, '触发高温全速守护或风扇堵转异常时自动推送告警（每类 10 分钟冷却防刷屏）')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl' }, [ swWhEnable.node ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '自动复用 FM350 5G 插件 Webhook'),
+							E('div', { 'class': 'zfan-form-desc' }, '开启且下方独立 URL 留空时，自动沿用已配置的 FM350 飞书 / 企微 / Telegram / Bark 通道')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl' }, [ swWhReuse.node ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '独立 Webhook 平台类型'),
+							E('div', { 'class': 'zfan-form-desc' }, '填写独立地址时按所选平台构造 JSON 载荷')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:220px;' }, [ selWhType ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '独立 Webhook URL（可选）'),
+							E('div', { 'class': 'zfan-form-desc' }, '须以 http:// 或 https:// 开头；留空则按复用策略继承 FM350')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:320px;' }, [ inpWhUrl ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, '独立密钥 / Telegram Chat ID（可选）'),
+							E('div', { 'class': 'zfan-form-desc' }, '仅提交变更，不会在页面回显明文密钥')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:320px;' }, [ inpWhSecret, btnClearWhSecret ])
+					])
+				])
+			]),
+			E('div', { 'class': 'zfan-card' }, [
+				E('div', { 'class': 'zfan-sec-head' }, [
 					E('h3', { 'class': 'zfan-sec-title' }, '诊断日志与配置备份'),
 					E('div', { 'class': 'zfan-actions' }, [
 						selLogLevel, btnRefreshLogs, btnClearLogs, btnExportCfg, btnImportCfg, btnResetCfg
@@ -1278,6 +1426,7 @@ return view.extend({
 			busyAction = true;
 			btnSaveCurve.disabled = true;
 			btnSaveHw.disabled = true;
+			btnSaveWh.disabled = true;
 			var payload = {
 				enabled: !!draft.enabled,
 				curve_mode: draft.curve_mode,
@@ -1309,16 +1458,24 @@ return view.extend({
 				night_start: parseInt(draft.night_start, 10) || 0,
 				night_end: parseInt(draft.night_end, 10) || 0,
 				night_max_duty: parseInt(draft.night_max_duty, 10) || 128,
+				webhook_enable: !!draft.webhook_enable,
+				webhook_reuse_fm350: draft.webhook_reuse_fm350 !== false,
+				webhook_type: draft.webhook_type || 'custom',
+				webhook_url: (draft.webhook_url || '').trim(),
 				log_level: parseInt(draft.log_level, 10) || 0
 			};
+			if (webhookSecretDirty)
+				payload.webhook_secret = (draft.webhook_secret || '').trim();
 			callSetConfig(payload).then(function(r) {
 				busyAction = false;
 				btnSaveCurve.disabled = false;
 				btnSaveHw.disabled = false;
+				btnSaveWh.disabled = false;
 				if (!isRpcOk(r)) {
 					showToast((r && r.error) || '配置校验失败', 'err');
 					return;
 				}
+				webhookSecretDirty = false;
 				clearDirty();
 				if (r.status)
 					applyStatus(r.status);
@@ -1328,6 +1485,7 @@ return view.extend({
 				busyAction = false;
 				btnSaveCurve.disabled = false;
 				btnSaveHw.disabled = false;
+				btnSaveWh.disabled = false;
 				showToast('保存配置异常：' + e, 'err');
 			});
 		}
@@ -1970,6 +2128,16 @@ return view.extend({
 			inpSlowInt.value = String(draft.slow_interval ?? 30);
 			inpModemOffset.value = String(draft.modem_temp_offset ?? 0);
 			selAggMode.value = draft.agg_mode === 'avg' ? 'avg' : 'max';
+			swWhEnable.input.checked = !!draft.webhook_enable;
+			swWhReuse.input.checked = draft.webhook_reuse_fm350 !== false;
+			selWhType.value = draft.webhook_type || 'custom';
+			inpWhUrl.value = draft.webhook_url || '';
+			if (!webhookSecretDirty) {
+				inpWhSecret.value = '';
+				inpWhSecret.setAttribute('placeholder', draft.webhook_secret_set
+					? '已保存密钥（留空保持不变）'
+					: '可选 · Custom Bearer 密钥或 Telegram Chat ID');
+			}
 			selLogLevel.value = String(draft.log_level ?? 1);
 			updateSoftpwmVisibility();
 			renderCurveEditor();
@@ -2140,6 +2308,39 @@ return view.extend({
 
 			renderSensors(thermal, st.ts);
 			renderTrendChart();
+
+			// 24h Daily Thermal Summary (v1.4.0)
+			var ds = st.daily_stats || {};
+			dailyDayPill.textContent = (ds.day ? (ds.day + ' · ') : '') + (ds.samples ? (ds.samples + ' 次采样') : '等待采集');
+			if (ds.peak_temp !== null && ds.peak_temp !== undefined) {
+				dailyPeakEl.textContent = fmtTemp(ds.peak_temp);
+				dailyPeakEl.className = 'zfan-daily-val ' + tempLevelClass(ds.peak_temp, true);
+				var pkParts = [];
+				if (ds.peak_ts) pkParts.push(fmtClock(ds.peak_ts));
+				if (ds.peak_sensor) pkParts.push(ds.peak_sensor);
+				dailyPeakSubEl.textContent = pkParts.length ? pkParts.join(' · ') : '今日最高记录';
+			} else {
+				dailyPeakEl.textContent = '—';
+				dailyPeakEl.className = 'zfan-daily-val';
+				dailyPeakSubEl.textContent = '等待守护进程写入';
+			}
+			dailyAvgDutyEl.textContent = (ds.avg_duty_pct !== null && ds.avg_duty_pct !== undefined) ? (ds.avg_duty_pct + '%') : '—';
+			var critCnt = Number(ds.crit_events || 0);
+			var stallCnt = Number(ds.stall_events || 0);
+			dailyCritEl.textContent = critCnt + ' 次';
+			dailyCritEl.className = 'zfan-daily-val' + (critCnt > 0 ? ' is-err' : '');
+			dailyStallEl.textContent = stallCnt + ' 次';
+			dailyStallEl.className = 'zfan-daily-val' + (stallCnt > 0 ? ' is-err' : '');
+
+			// Resolved Webhook channel status pill
+			var wr = st.webhook_resolved || {};
+			if (wr.ready) {
+				whStatusPill.textContent = (wr.source === 'fm350' ? '已复用 FM350 · ' : '独立通道 · ') + (wr.type || 'custom');
+				whStatusPill.className = 'zfan-pill ' + (wr.source === 'fm350' ? 'is-ok' : 'is-brand');
+			} else {
+				whStatusPill.textContent = cfg.webhook_enable ? '未配置目标地址' : '未配置通道';
+				whStatusPill.className = 'zfan-pill' + (cfg.webhook_enable ? ' is-warn' : '');
+			}
 		}
 
 		function refreshNow() {

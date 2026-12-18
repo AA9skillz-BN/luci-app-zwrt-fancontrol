@@ -222,12 +222,35 @@ return {
 
 		export_config: {
 			call: function() {
+				let cfg = core.load_config();
+				let safe_cfg = {};
+				for (let k in cfg)
+					safe_cfg[k] = (k == 'webhook_secret') ? '' : cfg[k];
 				return {
 					ok: true,
 					schema: 1,
 					version: core.VERSION,
-					config: core.load_config()
+					config: safe_cfg
 				};
+			}
+		},
+
+		test_webhook: {
+			call: function() {
+				let cfg = core.load_config();
+				let b = core.board_info();
+				let st = core.read_state();
+				let temp_s = (st && st.peak_temp != null) ? sprintf('%.1f°C', st.peak_temp) : '未知';
+				let duty_s = (st && st.actual_duty != null)
+					? sprintf('%d%% (PWM %d)', core.duty_to_pct(st.actual_duty), st.actual_duty)
+					: '未知';
+				return core.send_webhook_alert(
+					cfg,
+					'fan_test',
+					'【ZWRT 风扇告警测试】',
+					sprintf('设备: %s\n当前温度: %s · 风扇转速: %s\n这是一条来自 ZWRT 智能风扇温控的测试推送。',
+						b.model || b.board_name || 'Router', temp_s, duty_s)
+				);
 			}
 		},
 

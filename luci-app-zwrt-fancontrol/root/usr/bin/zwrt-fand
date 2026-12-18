@@ -46,6 +46,10 @@ let ctrl = {
 	ema_temp: null,
 	stall_streak: 0,
 	stall_recover_ts: 0,
+	prev_crit_active: false,
+	prev_stall_detected: false,
+	last_crit_wh_ts: 0,
+	last_stall_wh_ts: 0,
 	selftest_until: 0,
 	selftest_duty: 255,
 	override_until: 0,
@@ -260,6 +264,49 @@ while (running) {
 		});
 
 		core.append_history(state_ts, sensors.peak_temp, cur_duty, cur_rpm, seq_changed);
+		core.update_daily_stats(
+			state_ts,
+			sensors.peak_temp,
+			sensors.dominant_name,
+			cur_duty,
+			!!decision.crit_active,
+			stall_detected,
+			{ crit_active: ctrl.prev_crit_active, stall_detected: ctrl.prev_stall_detected },
+			false
+		);
+
+		if (cfg.webhook_enable) {
+			if (decision.crit_active && (state_ts - (ctrl.last_crit_wh_ts || 0)) >= 600) {
+				ctrl.last_crit_wh_ts = state_ts;
+				let ct = sensors.raw_peak_temp != null ? sensors.raw_peak_temp : (sensors.peak_temp ?? 0.0);
+				let wh_res = core.send_webhook_alert(
+					cfg,
+					'fan_overheat',
+					'【ZWRT 风扇高温守护告警】',
+					sprintf('热源 %s 达到 %.1f°C（阈值 %d°C），风扇已强制 100%% 全速散热，请检查风道与负载！',
+						sensors.dominant_name || 'SoC', ct, cfg.temp_crit)
+				);
+				core.log_event(cfg, wh_res.ok ? 2 : 1, wh_res.ok
+					? ('已推送高温守护 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
+					: ('高温 Webhook 告警推送失败：' + (wh_res.error || 'unknown')));
+			}
+			if (stall_detected && (state_ts - (ctrl.last_stall_wh_ts || 0)) >= 600) {
+				ctrl.last_stall_wh_ts = state_ts;
+				let wh_res = core.send_webhook_alert(
+					cfg,
+					'fan_stall',
+					'【ZWRT 风扇疑似堵转告警】',
+					sprintf('当前 PWM %d (%d%%) 但测速读数为 0 RPM，高压脱困脉冲后仍未恢复，请检查风扇扇叶与供电！',
+						cur_duty ?? 0, core.duty_to_pct(cur_duty) ?? 0)
+				);
+				core.log_event(cfg, wh_res.ok ? 2 : 1, wh_res.ok
+					? ('已推送风扇堵转 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
+					: ('堵转 Webhook 告警推送失败：' + (wh_res.error || 'unknown')));
+			}
+		}
+
+		ctrl.prev_crit_active = !!decision.crit_active;
+		ctrl.prev_stall_detected = stall_detected;
 	}
 
 	if (running)

@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -273,6 +273,11 @@ export function default_config() {
 		night_start: 23,
 		night_end: 7,
 		night_max_duty: 128,
+		webhook_enable: false,
+		webhook_reuse_fm350: true,
+		webhook_type: 'custom',
+		webhook_url: '',
+		webhook_secret: '',
 		log_level: 1,
 		curve_warning: null
 	};
@@ -387,6 +392,17 @@ export function load_config(c_override) {
 	cfg.night_start = clamp(parse_int(get('night_start'), cfg.night_start), 0, 23);
 	cfg.night_end = clamp(parse_int(get('night_end'), cfg.night_end), 0, 23);
 	cfg.night_max_duty = clamp(parse_int(get('night_max_duty'), cfg.night_max_duty), 0, 255);
+	cfg.webhook_enable = parse_bool(get('webhook_enable'), cfg.webhook_enable);
+	cfg.webhook_reuse_fm350 = parse_bool(get('webhook_reuse_fm350'), cfg.webhook_reuse_fm350);
+	let wt = get('webhook_type');
+	if (wt == 'custom' || wt == 'feishu' || wt == 'wecom' || wt == 'telegram' || wt == 'bark')
+		cfg.webhook_type = wt;
+	let wu = trim('' + (get('webhook_url') ?? ''));
+	if (length(wu) == 0 || (length(wu) <= 512 && match(wu, /^https?:\/\/[^\s]+$/)))
+		cfg.webhook_url = wu;
+	let ws = trim('' + (get('webhook_secret') ?? ''));
+	if (length(ws) <= 256 && !match(ws, /[\r\n]/))
+		cfg.webhook_secret = ws;
 	cfg.log_level = clamp(parse_int(get('log_level'), cfg.log_level), 0, 3);
 	return cfg;
 }
@@ -479,9 +495,30 @@ export function validate_config_patch(patch, base) {
 		}
 	}
 
-	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable' ]) {
+	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable', 'webhook_enable', 'webhook_reuse_fm350' ]) {
 		if (bk in patch)
 			cfg[bk] = parse_bool(patch[bk], cfg[bk]);
+	}
+
+	if ('webhook_type' in patch) {
+		let wt = trim('' + (patch.webhook_type ?? ''));
+		if (wt != 'custom' && wt != 'feishu' && wt != 'wecom' && wt != 'telegram' && wt != 'bark')
+			return { ok: false, error: '不支持的 Webhook 平台类型（仅支持 custom / feishu / wecom / telegram / bark）' };
+		cfg.webhook_type = wt;
+	}
+
+	if ('webhook_url' in patch) {
+		let wu = trim('' + (patch.webhook_url ?? ''));
+		if (length(wu) > 0 && (length(wu) > 512 || !match(wu, /^https?:\/\/[^\s]+$/)))
+			return { ok: false, error: 'Webhook URL 须以 http:// 或 https:// 开头且不含空白字符' };
+		cfg.webhook_url = wu;
+	}
+
+	if ('webhook_secret' in patch) {
+		let ws = trim('' + (patch.webhook_secret ?? ''));
+		if (length(ws) > 256 || match(ws, /[\r\n]/))
+			return { ok: false, error: 'Webhook 密钥长度不能超过 256 且不能包含换行符' };
+		cfg.webhook_secret = ws;
 	}
 
 	if ('agg_mode' in patch) {
@@ -551,6 +588,11 @@ export function save_config(cfg, c_override) {
 	c.set(CONFIG_PKG, CONFIG_SEC, 'night_start', '' + int(cfg.night_start));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'night_end', '' + int(cfg.night_end));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'night_max_duty', '' + int(cfg.night_max_duty));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'webhook_enable', cfg.webhook_enable ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'webhook_reuse_fm350', cfg.webhook_reuse_fm350 ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'webhook_type', cfg.webhook_type || 'custom');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'webhook_url', cfg.webhook_url || '');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'webhook_secret', cfg.webhook_secret || '');
 	c.set(CONFIG_PKG, CONFIG_SEC, 'log_level', '' + int(cfg.log_level));
 	c.commit(CONFIG_PKG);
 	return true;
@@ -1602,6 +1644,197 @@ export function clear_temp_override(silent) {
 		signal_daemon_wake();
 }
 
+export function resolve_webhook_cfg(cfg, c_override) {
+	let out = {
+		source: 'self',
+		type: (cfg && cfg.webhook_type) || 'custom',
+		url: trim('' + ((cfg && cfg.webhook_url) || '')),
+		secret: trim('' + ((cfg && cfg.webhook_secret) || ''))
+	};
+	if (length(out.url) == 0 && cfg && cfg.webhook_reuse_fm350) {
+		let c = c_override;
+		if (!c) {
+			try {
+				c = cursor();
+			} catch (e) {
+				c = null;
+			}
+		}
+		if (c) {
+			try {
+				let fu = trim('' + (c.get('fm350', 'main', 'webhook_url') ?? ''));
+				if (length(fu) > 0 && length(fu) <= 512 && match(fu, /^https?:\/\/[^\s]+$/)) {
+					let ft = trim('' + (c.get('fm350', 'main', 'webhook_type') ?? 'custom'));
+					if (ft != 'feishu' && ft != 'wecom' && ft != 'telegram' && ft != 'bark')
+						ft = 'custom';
+					let fs_sec = trim('' + (c.get('fm350', 'main', 'webhook_secret') ?? ''));
+					out.source = 'fm350';
+					out.type = ft;
+					out.url = fu;
+					out.secret = fs_sec;
+				}
+			} catch (e) {}
+		}
+	}
+	return out;
+}
+
+export function build_webhook_payload(kind, secret, event_code, title, detail) {
+	let body = title + '\n' + detail;
+	if (kind == 'feishu') {
+		return {
+			msg_type: 'text',
+			content: { text: body }
+		};
+	}
+	if (kind == 'wecom') {
+		return {
+			msgtype: 'text',
+			text: { content: body }
+		};
+	}
+	if (kind == 'telegram') {
+		return {
+			chat_id: secret || '',
+			text: body
+		};
+	}
+	if (kind == 'bark') {
+		return {
+			title: title,
+			body: detail,
+			group: 'ZWRT-Fan'
+		};
+	}
+	return {
+		event: event_code || 'fan_alert',
+		source: 'zwrt-fancontrol',
+		title: title,
+		detail: detail,
+		ts: time()
+	};
+}
+
+export function send_webhook_alert(cfg, event_code, title, detail, c_override) {
+	let wh = resolve_webhook_cfg(cfg, c_override);
+	if (length(wh.url) == 0)
+		return { ok: false, error: '未配置 Webhook 地址，且未检测到可复用的 FM350 Webhook 通道' };
+
+	let payload = build_webhook_payload(wh.type, wh.secret, event_code, title, detail);
+	if (length(sys_root()) > 0) {
+		return {
+			ok: true,
+			mock: true,
+			source: wh.source,
+			type: wh.type,
+			payload: payload
+		};
+	}
+
+	let tmp_body = ensure_run_dir() + '/wh_payload.json';
+	if (writefile(tmp_body, sprintf('%J', payload)) == null)
+		return { ok: false, error: '无法写入 Webhook 临时载荷文件' };
+
+	let argv = [
+		'curl', '-fsS',
+		'--connect-timeout', '5',
+		'--max-time', '10',
+		'-X', 'POST',
+		'-H', 'Content-Type: application/json'
+	];
+	if (wh.type == 'custom' && length(wh.secret) > 0)
+		push(argv, '-H', 'Authorization: Bearer ' + wh.secret);
+	push(argv, '--data-binary', '@' + tmp_body, wh.url);
+
+	let rc = system(argv);
+	unlink(tmp_body);
+	if (rc != 0)
+		return { ok: false, error: 'Webhook 推送失败 (curl exit ' + rc + ')', source: wh.source, type: wh.type };
+
+	return { ok: true, source: wh.source, type: wh.type };
+}
+
+function local_day_key(ts) {
+	let lt = localtime(ts || time());
+	return sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday);
+}
+
+function empty_daily_stats(day) {
+	return {
+		day: day,
+		samples: 0,
+		peak_temp: null,
+		peak_ts: null,
+		peak_sensor: null,
+		duty_sum: 0,
+		avg_duty_pct: null,
+		crit_events: 0,
+		stall_events: 0,
+		updated_ts: 0
+	};
+}
+
+let _daily_cache = null;
+let _daily_cache_dir = '';
+let _daily_disk_ts = 0;
+
+export function read_daily_stats(now) {
+	let ts = now || time();
+	let today = local_day_key(ts);
+	let raw = parse_json_safe(readfile(run_dir() + '/daily_stats.json'), null);
+	if (!raw || type(raw) != 'object' || raw.day != today)
+		return empty_daily_stats(today);
+	return raw;
+}
+
+export function update_daily_stats(now, peak_temp, dominant_name, duty, crit_active, stall_detected, prev_state, force_write) {
+	let ts = now || time();
+	let today = local_day_key(ts);
+	let rdir = run_dir();
+	let st = (_daily_cache && _daily_cache_dir == rdir && _daily_cache.day == today)
+		? _daily_cache
+		: read_daily_stats(ts);
+
+	if (st.day != today) {
+		st = empty_daily_stats(today);
+		_daily_disk_ts = 0;
+	}
+
+	let is_new_peak = false;
+	let is_event = false;
+	st.samples = (st.samples || 0) + 1;
+	if (duty != null) {
+		st.duty_sum = (st.duty_sum || 0) + clamp(int(duty), 0, 255);
+		st.avg_duty_pct = duty_to_pct(round_int((st.duty_sum * 1.0) / (st.samples * 1.0)));
+	}
+	if (peak_temp != null) {
+		let pt = round_int(peak_temp * 10.0) / 10.0;
+		if (st.peak_temp == null || pt > st.peak_temp) {
+			st.peak_temp = pt;
+			st.peak_ts = ts;
+			st.peak_sensor = dominant_name || st.peak_sensor || null;
+			is_new_peak = true;
+		}
+	}
+	if (crit_active && !(prev_state && prev_state.crit_active)) {
+		st.crit_events = (st.crit_events || 0) + 1;
+		is_event = true;
+	}
+	if (stall_detected && !(prev_state && prev_state.stall_detected)) {
+		st.stall_events = (st.stall_events || 0) + 1;
+		is_event = true;
+	}
+	st.updated_ts = ts;
+	_daily_cache = st;
+	_daily_cache_dir = rdir;
+
+	if (force_write || is_new_peak || is_event || st.samples == 1 || (ts - _daily_disk_ts) >= 60) {
+		atomic_write(rdir + '/daily_stats.json', sprintf('%J\n', st));
+		_daily_disk_ts = ts;
+	}
+	return st;
+}
+
 export function build_status(c_override) {
 	let now = time();
 	let cfg = load_config(c_override);
@@ -1643,6 +1876,12 @@ export function build_status(c_override) {
 	let ov_effective = ov_active && !crit_now && st_rem == 0;
 	let ov_rem_str = ov_rem >= 60 ? sprintf('%dm %02ds', int(ov_rem / 60), ov_rem % 60) : sprintf('%ds', ov_rem);
 
+	let wh_resolved = resolve_webhook_cfg(cfg, c_override);
+	let pub_cfg = {};
+	for (let k in cfg)
+		pub_cfg[k] = (k == 'webhook_secret') ? '' : cfg[k];
+	pub_cfg.webhook_secret_set = length(cfg.webhook_secret || '') > 0;
+
 	return {
 		version: VERSION,
 		ts: now,
@@ -1650,7 +1889,13 @@ export function build_status(c_override) {
 		daemon_pid: daemon_running && st ? st.pid : null,
 		daemon_uptime: daemon_running && st && st.started_ts ? (now - st.started_ts) : 0,
 		board: binfo,
-		config: cfg,
+		config: pub_cfg,
+		webhook_resolved: {
+			ready: length(wh_resolved.url) > 0,
+			source: wh_resolved.source,
+			type: wh_resolved.type
+		},
+		daily_stats: read_daily_stats(now),
 		presets: PRESETS,
 		active_adapter: active,
 		adapters: adapters,

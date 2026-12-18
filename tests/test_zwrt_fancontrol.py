@@ -43,14 +43,14 @@ class PackageContractTests(unittest.TestCase):
         entry = acl["luci-app-zwrt-fancontrol"]
         for m in ("status", "history", "logs", "export_config"):
             self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_fancontrol"])
-        for m in ("set_mode", "set_override", "set_config", "apply_preset", "selftest", "service_action", "import_config", "reset_defaults", "clear_logs"):
+        for m in ("set_mode", "set_override", "set_config", "apply_preset", "selftest", "service_action", "import_config", "reset_defaults", "clear_logs", "test_webhook"):
             self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_fancontrol"])
         self.assertIn("zwrt_fancontrol", entry["write"]["uci"])
 
         # Main package is universal (PKGARCH:=all) and does NOT hard-depend on kmod-airpi-gpio-fan
         mk = (PKG / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-fancontrol", mk)
-        self.assertIn("PKG_VERSION:=1.3.0", mk)
+        self.assertIn("PKG_VERSION:=1.4.0", mk)
         self.assertIn("PKGARCH:=all", mk)
         depends_lines = [ln for ln in mk.splitlines() if "DEPENDS:=" in ln]
         self.assertTrue(depends_lines)
@@ -409,6 +409,65 @@ let ov_exp = core.compute_control(ov_cfg, { peak_temp: 68.0, raw_peak_temp: 68.0
 assert(ov_exp.override_active == false && ov_exp.mode_effective == 'auto' && ov_exp.target_duty == 192);
 core.clear_temp_override(true);
 assert(core.read_temp_override() == null);
+
+// 12. v1.4.0: Webhook alert config validation, FM350 channel reuse, 5-provider payload & 24h daily stats
+assert(core.validate_config_patch({ webhook_type: 'bogus' }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ webhook_url: 'ftp://bad.example/hook' }, core.default_config()).ok == false);
+assert(core.validate_config_patch({ webhook_url: 'https://example.com/has space' }, core.default_config()).ok == false);
+let wh_good = core.validate_config_patch({
+	webhook_enable: true,
+	webhook_reuse_fm350: true,
+	webhook_type: 'feishu',
+	webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-demo',
+	webhook_secret: 'tok_123'
+}, core.default_config());
+assert(wh_good.ok == true && wh_good.cfg.webhook_enable == true && wh_good.cfg.webhook_type == 'feishu');
+
+// FM350 fallback reuse via mock UCI cursor when local URL is blank
+let mock_uci = {
+	get: function(pkg, sec, opt) {
+		if (pkg == 'fm350' && sec == 'main') {
+			if (opt == 'webhook_url') return 'https://api.day.app/demo';
+			if (opt == 'webhook_type') return 'bark';
+			if (opt == 'webhook_secret') return 'sec_fm';
+		}
+		return null;
+	}
+};
+let reuse_cfg = core.default_config();
+reuse_cfg.webhook_enable = true;
+reuse_cfg.webhook_reuse_fm350 = true;
+reuse_cfg.webhook_url = '';
+let wh_resolved = core.resolve_webhook_cfg(reuse_cfg, mock_uci);
+assert(wh_resolved.source == 'fm350' && wh_resolved.type == 'bark' && wh_resolved.url == 'https://api.day.app/demo');
+
+// All 5 webhook provider payload shapes
+assert(core.build_webhook_payload('feishu', '', 'fan_overheat', 'T', 'D').msg_type == 'text');
+assert(core.build_webhook_payload('wecom', '', 'fan_overheat', 'T', 'D').msgtype == 'text');
+assert(core.build_webhook_payload('telegram', '12345', 'fan_overheat', 'T', 'D').chat_id == '12345');
+assert(core.build_webhook_payload('bark', '', 'fan_overheat', 'T', 'D').group == 'ZWRT-Fan');
+assert(core.build_webhook_payload('custom', '', 'fan_stall', 'T', 'D').event == 'fan_stall');
+
+// Mock send_webhook_alert (sys_root set -> deterministic mock, zero network)
+let wh_miss = core.send_webhook_alert(core.default_config(), 'fan_test', 'T', 'D');
+assert(wh_miss.ok == false);
+let wh_sent = core.send_webhook_alert(reuse_cfg, 'fan_test', 'T', 'D', mock_uci);
+assert(wh_sent.ok == true && wh_sent.mock == true && wh_sent.source == 'fm350' && wh_sent.type == 'bark');
+
+// 24h Daily thermal stats: peak tracking, avg duty, edge-triggered crit/stall counters, midnight day rollover
+let day1_ts = 1700000000;
+let ds1 = core.update_daily_stats(day1_ts, 62.0, 'Wi-Fi 5G', 128, false, false, null, true);
+assert(ds1.samples == 1 && ds1.peak_temp == 62.0 && ds1.peak_sensor == 'Wi-Fi 5G' && ds1.avg_duty_pct == 50);
+let ds2 = core.update_daily_stats(day1_ts + 30, 74.5, 'CPU / SoC', 255, true, false, { crit_active: false, stall_detected: false }, true);
+assert(ds2.samples == 2 && ds2.peak_temp == 74.5 && ds2.peak_sensor == 'CPU / SoC' && ds2.crit_events == 1);
+// Sustained crit_active does NOT double-count
+let ds3 = core.update_daily_stats(day1_ts + 60, 72.0, 'CPU / SoC', 255, true, true, { crit_active: true, stall_detected: false }, true);
+assert(ds3.peak_temp == 74.5 && ds3.crit_events == 1 && ds3.stall_events == 1);
+let ds_disk = core.read_daily_stats(day1_ts + 90);
+assert(ds_disk.samples == 3 && ds_disk.peak_temp == 74.5 && ds_disk.stall_events == 1);
+// Next calendar day (+86400s) rolls over cleanly
+let ds_next = core.update_daily_stats(day1_ts + 86400, 48.0, 'Wi-Fi 2.4G', 64, false, false, null, true);
+assert(ds_next.samples == 1 && ds_next.peak_temp == 48.0 && ds_next.crit_events == 0 && ds_next.stall_events == 0);
 
 print('ucode core engine verified\n');
 '''

@@ -54,5 +54,12 @@ config fan 'main'
 	option night_end '7'
 	option night_max_duty '128'
 
+	# 异常告警 Webhook 推送（高温守护 / 风扇堵转，可自动复用 fm350d Webhook）
+	option webhook_enable '0'
+	option webhook_reuse_fm350 '1'
+	option webhook_type 'custom'
+	option webhook_url ''
+	option webhook_secret ''
+
 	# 诊断日志：0=关闭 1=仅错误 2=信息 3=调试
 	option log_level '1'

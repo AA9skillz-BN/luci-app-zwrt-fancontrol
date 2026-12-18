@@ -1216,6 +1216,62 @@ html[data-density="compact"] .zfan-matrix-row { padding: 7px 10px; }
 	white-space: nowrap;
 }
 
+/* v1.4.0: 24h Daily Thermal Summary Strip */
+.zfan-daily-box {
+	margin-top: 14px;
+	padding-top: 14px;
+	border-top: 1px dashed var(--zf-line);
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+.zfan-daily-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.zfan-daily-title {
+	font-size: 13px;
+	font-weight: 700;
+	color: var(--zf-fg);
+}
+.zfan-daily-grid {
+	display: grid;
+	grid-template-columns: repeat(4, 1fr);
+	gap: 10px;
+}
+.zfan-daily-cell {
+	padding: 10px 12px;
+	border-radius: 11px;
+	background: var(--zf-sub);
+	border: 1px solid var(--zf-line);
+	min-width: 0;
+}
+.zfan-daily-val {
+	font-size: 16px;
+	font-weight: 800;
+	margin-top: 2px;
+	font-variant-numeric: tabular-nums;
+}
+.zfan-daily-val.is-cool { color: var(--zf-cool); }
+.zfan-daily-val.is-ok { color: var(--zf-ok); }
+.zfan-daily-val.is-warn { color: var(--zf-warn); }
+.zfan-daily-val.is-hot { color: var(--zf-hot); }
+.zfan-daily-val.is-err { color: var(--zf-err); }
+.zfan-daily-sub {
+	font-size: 11.5px;
+	color: var(--zf-muted);
+	margin-top: 2px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+@media (max-width: 860px) {
+	.zfan-daily-grid { grid-template-columns: repeat(2, 1fr); }
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.zfan-rotor-svg,
 	.zfan-rotor-ring.is-spinning::after {

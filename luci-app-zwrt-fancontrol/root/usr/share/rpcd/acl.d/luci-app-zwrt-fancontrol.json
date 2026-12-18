@@ -25,7 +25,8 @@
 					"service_action",
 					"import_config",
 					"reset_defaults",
-					"clear_logs"
+					"clear_logs",
+					"test_webhook"
 				]
 			},
 			"uci": [

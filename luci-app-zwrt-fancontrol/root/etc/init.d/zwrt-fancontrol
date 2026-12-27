@@ -111,6 +111,7 @@ apply_stop_duty_all() {
 	fi
 
 	# 1. Explicit user driver_path if writable
+	local handled=0
 	if [ -n "$drv_path" ] && [ -w "$drv_path" ]; then
 		case "$drv_path" in
 			/sys/class/pwm/*/duty_cycle)
@@ -121,18 +122,22 @@ apply_stop_duty_all() {
 					raw_dc=$(( (hw_duty * period + 127) / 255 ))
 					printf '%s\n' "$raw_dc" > "$drv_path" 2>/dev/null || true
 					[ -w "$pdir/enable" ] && printf '1\n' > "$pdir/enable" 2>/dev/null || true
+					handled=1
 				fi
 				;;
 			/sys/class/hwmon/*/pwm*)
 				en_path="${drv_path}_enable"
 				[ -w "$en_path" ] && [ "$(cat "$en_path" 2>/dev/null)" != "1" ] && printf '1\n' > "$en_path" 2>/dev/null || true
 				printf '%s\n' "$hw_duty" > "$drv_path" 2>/dev/null || true
+				handled=1
 				;;
 			*)
 				printf '%s\n' "$hw_duty" > "$drv_path" 2>/dev/null || true
+				handled=1
 				;;
 		esac
 	fi
+	[ "$handled" = "1" ] && return 0
 
 	# 2. hwmon PWM
 	pwm=$(find_hwmon_pwm || true)

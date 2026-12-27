@@ -124,6 +124,8 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("fan_stall_resolved", fand_src)
         self.assertIn("async: true", fand_src)
         self.assertIn("!forced", fand_src)
+        self.assertIn("let woke = wake_flag", fand_src, "Imp #6: must snapshot wake_flag before clearing it")
+        self.assertIn("seq_changed || woke ||", fand_src, "Imp #6: USR1/HUP must trigger UCI reload")
 
         fanctl_src = (PKG / "root/usr/bin/zwrt-fanctl").read_text(encoding="utf-8")
         self.assertIn("clear_temp_override(true)", fanctl_src)
@@ -136,8 +138,16 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("VERSION = '1.5.0'", core_src)
         self.assertIn("umask 077", core_src)
         self.assertIn("curl -K", core_src)
-        self.assertIn("飞书加签需要安装 openssl-util", core_src)
+        self.assertIn("hmac_sha256_b64", core_src, "Crit #1: Feishu HMAC-SHA256 must run in pure ucode without secret on openssl argv")
+        self.assertNotIn("-hmac ", core_src, "Crit #1: must never pass HMAC secret on openssl argv")
+        self.assertNotIn("printf '%s' ' + shell_sq(cfg_text)", core_src, "Crit #1: must never pass curl -K config on sh -c argv")
+        self.assertNotIn("printf '%s' ' + shell_sq(body_json)", core_src, "Crit #1: must never pass webhook body on sh -c argv")
+        self.assertIn("self_pid_str", core_src, "Crit #1: webhook temp files must include PID")
+        self.assertIn("/[\\r\\n]/g", core_src, "Crit #1: curl_cfg_esc must strip CR/LF")
         self.assertNotIn("wh_payload.json", core_src, "must not use fixed shared wh_payload.json path")
+
+        # Imp #9: apply_stop_duty_all with explicit driver_path must not clobber sibling pwmchip channels
+        self.assertIn("handled=1", init_src, "Imp #9: apply_stop_duty_all must track handled=1 when driver_path succeeds")
 
         kmod_src = (KMOD / "src/airpi-gpio-fan.c").read_text(encoding="utf-8")
         self.assertIn("cycle_set", kmod_src)
@@ -535,14 +545,15 @@ print('ucode core engine verified\n');
             write_lf(sys_root / "sys/class/thermal/thermal_zone0/temp", "38000\n")
             write_lf(sys_root / "sys/class/thermal/thermal_zone1/type", "acpitz\n")
             write_lf(sys_root / "sys/class/thermal/thermal_zone1/temp", "46000\n")
-            # Zero-fork FM350 cache file with leading epoch timestamp line + JSON
+            # Zero-fork FM350 cache file with fresh leading epoch timestamp line + JSON
             write_lf(
                 sys_root / "tmp/fm350.cache.status",
-                '1735000000\n{"ok":true,"status":{"temperature":{"peak":53.5,"modem":49.0}}}\n',
+                f'{int(__import__("time").time())}\n{{"ok":true,"status":{{"temperature":{{"peak":53.5,"modem":49.0}}}}}}\n',
             )
 
             script = r'''
 import * as core from 'zwrt_fan.core';
+import { writefile } from 'fs';
 
 // 1. Sub-zero winter temp (-15°C) is valid, 0.0°C and -45°C are rejected
 let cfg = core.default_config();
@@ -620,6 +631,33 @@ let adapters = core.detect_adapters();
 let act = core.select_adapter(icfg, adapters, core.board_info());
 let iwr = core.write_adapter_duty(act, 64, icfg);
 assert(iwr.ok == true && iwr.written_raw == 191 && iwr.actual_duty == 64 && iwr.readback_ok == true, 'pwm_invert must write 191 and readback semantic 64');
+
+// 5b. Final-review Imp #8: night_max_duty < min_spin_duty must stop fan (0) instead of exceeding night cap
+let ncfg = core.default_config();
+ncfg.night_quiet_enable = true;
+ncfg.night_start = 23;
+ncfg.night_end = 7;
+ncfg.night_max_duty = 60;
+ncfg.min_spin_duty = 80;
+ncfg.hysteresis = 0;
+ncfg.min_hold = 0;
+ncfg.curve_points = [{ t: 30, d: 0 }, { t: 50, d: 120 }, { t: 85, d: 255 }];
+let nctrl = { last_duty: 100, last_written_duty: 100, last_change_ts: 0, band_idx: null, fail_streak: 0, crit_latched: false };
+let nr = core.compute_control(ncfg, { peak_temp: 50.0, raw_peak_temp: 50.0 }, nctrl, 1000, 1);
+assert(nr.night_quiet_active == true && nr.target_duty == 0, 'night_max_duty < min_spin_duty must stop fan (0), got ' + nr.target_duty);
+
+// 5c. Final-review Crit #1: pure-ucode RFC 4231 HMAC-SHA256 + curl_cfg_esc CR/LF strip
+assert(core.hmac_sha256_hex('Jefe', 'what do ya want for nothing?') == '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843', 'RFC 4231 HMAC-SHA256 mismatch');
+assert(length(core.hmac_sha256_b64('1700000000\nmysecret', '')) == 44, 'Feishu base64 HMAC must be 44 chars');
+assert(core.curl_cfg_esc('https://a.test/x\r\noutput = "/tmp/pwn"') == 'https://a.test/xoutput = \\"/tmp/pwn\\"', 'curl_cfg_esc must strip CR/LF');
+
+// 5d. Final-review Imp #7: read_modem_temp_live rejects stale /tmp/fm350.cache.status timestamp
+writefile(getenv('ZWRT_FAN_SYS_ROOT') + '/tmp/fm350.cache.status', '1000\n{"ok":true,"status":{"temperature":{"peak":99.0}}}\n');
+let stale_m = core.read_modem_temp_live();
+assert(stale_m.found == false, 'stale fm350.cache.status (ts=1000) must be ignored');
+writefile(getenv('ZWRT_FAN_SYS_ROOT') + '/tmp/fm350.cache.status', sprintf('%d\n{"ok":true,"status":{"temperature":{"peak":46.5}}}\n', time()));
+let fresh_m = core.read_modem_temp_live();
+assert(fresh_m.found == true && fresh_m.temp_c == 46.5, 'fresh fm350.cache.status must be read');
 
 // 6. RF-3: webhook_url/webhook_secret preserve-on-empty & explicit clear_* + status masking
 let base_wh = core.default_config();

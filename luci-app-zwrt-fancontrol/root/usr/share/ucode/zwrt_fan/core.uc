@@ -7,7 +7,7 @@
 // and optional GPIO soft-PWM (kmod-airpi-gpio-fan).
 
 import {
-	readfile, writefile, lsdir, stat, access, unlink, rename, mkdir, popen
+	readfile, writefile, open, lsdir, stat, access, unlink, rename, mkdir, popen
 } from 'fs';
 import { cursor } from 'uci';
 
@@ -1083,27 +1083,43 @@ function read_modem_temp_live() {
 			return { found: true, source: 'mock', temp_c: normalize_temp_c(v) };
 	}
 
-	// 1. Zero-fork FM350 exported temperature file (/tmp/zwrt-fm350-temp)
-	let fm_temp_raw = read_trim(sys_path('/tmp/zwrt-fm350-temp'));
+	let now = time();
+	// 1. Zero-fork FM350 exported temperature file (/tmp/zwrt-fm350-temp) with 180s staleness guard
+	let fm_temp_path = sys_path('/tmp/zwrt-fm350-temp');
+	let fm_temp_st = stat(fm_temp_path);
+	let fm_temp_age = fm_temp_st && fm_temp_st.mtime ? (now - fm_temp_st.mtime) : 9999;
+	let fm_temp_raw = (fm_temp_st && fm_temp_age >= -300 && fm_temp_age <= 180) ? read_trim(fm_temp_path) : null;
 	if (fm_temp_raw != null && length(fm_temp_raw) > 0) {
 		let v = parse_num(fm_temp_raw, null);
 		if (v != null)
 			return { found: true, source: 'fm350d', temp_c: normalize_temp_c(v) };
 	}
 
-	// 2. Zero-fork FM350 rpcd cache (/tmp/fm350.cache.status: line 1 epoch timestamp + JSON body)
-	let fm_cache = readfile(sys_path('/tmp/fm350.cache.status'));
+	// 2. Zero-fork FM350 rpcd cache (/tmp/fm350.cache.status: line 1 epoch timestamp + JSON body) with 180s staleness guard
+	let fm_cache_path = sys_path('/tmp/fm350.cache.status');
+	let fm_cache = readfile(fm_cache_path);
 	if (fm_cache != null && length(fm_cache) > 0) {
 		let body = '' + fm_cache;
 		let nl = index(body, '\n');
-		if (nl >= 0 && match(substr(body, 0, nl), /^[0-9]+$/))
+		let cache_fresh = true;
+		if (nl >= 0 && match(substr(body, 0, nl), /^[0-9]+$/)) {
+			let cache_ts = parse_int(substr(body, 0, nl), 0);
+			let age = now - cache_ts;
+			cache_fresh = (cache_ts > 0 && age >= -300 && age <= 180);
 			body = substr(body, nl + 1);
-		let parsed = parse_json_safe(body, null);
-		let tobj = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature : null;
-		if (tobj) {
-			let num = parse_num(tobj.peak ?? tobj.modem, null);
-			if (num != null)
-				return { found: true, source: 'fm350d', temp_c: normalize_temp_c(num) };
+		} else {
+			let cst = stat(fm_cache_path);
+			let age = cst && cst.mtime ? (now - cst.mtime) : 9999;
+			cache_fresh = (age >= -300 && age <= 180);
+		}
+		if (cache_fresh) {
+			let parsed = parse_json_safe(body, null);
+			let tobj = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature : null;
+			if (tobj) {
+				let num = parse_num(tobj.peak ?? tobj.modem, null);
+				if (num != null)
+					return { found: true, source: 'fm350d', temp_c: normalize_temp_c(num) };
+			}
 		}
 	}
 
@@ -1556,30 +1572,36 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 	}
 
 	// 5b. Optional Night Quiet ceiling (never overrides Critical Thermal Guard above)
+	let night_cap = null;
 	if (cfg.night_quiet_enable && in_night_window(cfg, ts, hour_override)) {
-		let cap = clamp(parse_int(cfg.night_max_duty, 128), 0, 255);
+		night_cap = clamp(parse_int(cfg.night_max_duty, 128), 0, 255);
 		out.night_quiet_active = true;
-		if (out.target_duty > cap) {
-			out.target_duty = cap;
-			out.reason = out.reason + sprintf(' · 夜间静音限速 ≤%d%%', duty_to_pct(cap));
+		if (out.target_duty > night_cap) {
+			out.target_duty = night_cap;
+			out.reason = out.reason + sprintf(' · 夜间静音限速 ≤%d%%', duty_to_pct(night_cap));
 		}
 	}
 
 	// 5b-2. Optional min_spin_duty deadband hysteresis (auto curve only; bypasses manual/override/selftest/crit_guard)
 	let min_spin = clamp(parse_int(cfg.min_spin_duty, 0), 0, 200);
 	if (min_spin > 0 && out.target_duty > 0 && out.target_duty < min_spin) {
-		let prev_w = ctrl.last_written_duty;
-		if (prev_w == null || prev_w === 0) {
+		if (night_cap != null && night_cap < min_spin) {
 			out.target_duty = 0;
-			out.reason = out.reason + sprintf(' · 低于起转下限 (<%d%% 保持停转)', duty_to_pct(min_spin));
+			out.reason = out.reason + ' · 夜间上限低于起转下限停转';
 		} else {
-			let stop_thresh = int(min_spin * 60 / 100);
-			if (out.target_duty < stop_thresh) {
+			let prev_w = ctrl.last_written_duty;
+			if (prev_w == null || prev_w === 0) {
 				out.target_duty = 0;
-				out.reason = out.reason + ' · 低于停转迟滞归零';
+				out.reason = out.reason + sprintf(' · 低于起转下限 (<%d%% 保持停转)', duty_to_pct(min_spin));
 			} else {
-				out.target_duty = min_spin;
-				out.reason = out.reason + sprintf(' · 维持最低起转 %d%%', duty_to_pct(min_spin));
+				let stop_thresh = int(min_spin * 60 / 100);
+				if (out.target_duty < stop_thresh) {
+					out.target_duty = 0;
+					out.reason = out.reason + ' · 低于停转迟滞归零';
+				} else {
+					out.target_duty = min_spin;
+					out.reason = out.reason + sprintf(' · 维持最低起转 %d%%', duty_to_pct(min_spin));
+				}
 			}
 		}
 	}
@@ -1832,13 +1854,166 @@ export function build_webhook_payload(kind, secret, event_code, title, detail) {
 
 let _wh_seq = 0;
 
+const SHA256_K = [
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+function rotr32(x, n) {
+	let u = x & 0xffffffff;
+	return ((u >> n) | ((u << (32 - n)) & 0xffffffff)) & 0xffffffff;
+}
+
+function sha256_bytes(bytes) {
+	let msg = [];
+	for (let i = 0; i < length(bytes); i++)
+		push(msg, bytes[i] & 0xff);
+	let bit_len = length(bytes) * 8;
+	push(msg, 0x80);
+	while ((length(msg) % 64) != 56)
+		push(msg, 0);
+	for (let s = 56; s >= 0; s -= 8)
+		push(msg, (bit_len >> s) & 0xff);
+
+	let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+	let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+
+	for (let off = 0; off < length(msg); off += 64) {
+		let w = [];
+		for (let i = 0; i < 16; i++) {
+			let j = off + i * 4;
+			push(w, ((msg[j] << 24) | (msg[j + 1] << 16) | (msg[j + 2] << 8) | msg[j + 3]) & 0xffffffff);
+		}
+		for (let i = 16; i < 64; i++) {
+			let w15 = w[i - 15] & 0xffffffff;
+			let w2 = w[i - 2] & 0xffffffff;
+			let s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & 0xffffffff;
+			let s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)) & 0xffffffff;
+			push(w, (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff);
+		}
+		let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
+		for (let i = 0; i < 64; i++) {
+			let S1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & 0xffffffff;
+			let ch = ((e & f) ^ (((~e) & 0xffffffff) & g)) & 0xffffffff;
+			let t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) & 0xffffffff;
+			let S0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & 0xffffffff;
+			let maj = ((a & b) ^ (a & c) ^ (b & c)) & 0xffffffff;
+			let t2 = (S0 + maj) & 0xffffffff;
+			hh = g; g = f; f = e; e = (d + t1) & 0xffffffff;
+			d = c; c = b; b = a; a = (t1 + t2) & 0xffffffff;
+		}
+		h0 = (h0 + a) & 0xffffffff;
+		h1 = (h1 + b) & 0xffffffff;
+		h2 = (h2 + c) & 0xffffffff;
+		h3 = (h3 + d) & 0xffffffff;
+		h4 = (h4 + e) & 0xffffffff;
+		h5 = (h5 + f) & 0xffffffff;
+		h6 = (h6 + g) & 0xffffffff;
+		h7 = (h7 + hh) & 0xffffffff;
+	}
+
+	let out = [];
+	for (let hv in [ h0, h1, h2, h3, h4, h5, h6, h7 ]) {
+		push(out, (hv >> 24) & 0xff);
+		push(out, (hv >> 16) & 0xff);
+		push(out, (hv >> 8) & 0xff);
+		push(out, hv & 0xff);
+	}
+	return out;
+}
+
+function str_to_bytes(s) {
+	let str = '' + (s ?? '');
+	let out = [];
+	for (let i = 0; i < length(str); i++)
+		push(out, ord(str, i) & 0xff);
+	return out;
+}
+
+function hmac_sha256_raw(key_str, msg_str) {
+	let kb = str_to_bytes(key_str);
+	if (length(kb) > 64)
+		kb = sha256_bytes(kb);
+	while (length(kb) < 64)
+		push(kb, 0);
+	let ipad = [];
+	let opad = [];
+	for (let i = 0; i < 64; i++) {
+		push(ipad, kb[i] ^ 0x36);
+		push(opad, kb[i] ^ 0x5c);
+	}
+	let mb = str_to_bytes(msg_str);
+	for (let i = 0; i < length(mb); i++)
+		push(ipad, mb[i]);
+	let inner = sha256_bytes(ipad);
+	for (let i = 0; i < length(inner); i++)
+		push(opad, inner[i]);
+	return sha256_bytes(opad);
+}
+
+export function hmac_sha256_hex(key_str, msg_str) {
+	let raw = hmac_sha256_raw(key_str, msg_str);
+	let parts = [];
+	for (let i = 0; i < length(raw); i++)
+		push(parts, sprintf('%02x', raw[i]));
+	return join('', parts);
+}
+
+export function hmac_sha256_b64(key_str, msg_str) {
+	let raw = hmac_sha256_raw(key_str, msg_str);
+	let tbl = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	let out = [];
+	let n = length(raw);
+	for (let i = 0; i < n; i += 3) {
+		let b0 = raw[i];
+		let b1 = (i + 1 < n) ? raw[i + 1] : 0;
+		let b2 = (i + 2 < n) ? raw[i + 2] : 0;
+		let triple = (b0 << 16) | (b1 << 8) | b2;
+		push(out, substr(tbl, (triple >> 18) & 0x3f, 1));
+		push(out, substr(tbl, (triple >> 12) & 0x3f, 1));
+		push(out, (i + 1 < n) ? substr(tbl, (triple >> 6) & 0x3f, 1) : '=');
+		push(out, (i + 2 < n) ? substr(tbl, triple & 0x3f, 1) : '=');
+	}
+	return join('', out);
+}
+
 function shell_sq(s) {
 	return "'" + replace('' + (s ?? ''), /'/g, "'\\''") + "'";
 }
 
-function curl_cfg_esc(s) {
-	let v = replace('' + (s ?? ''), /\\/g, '\\\\');
+export function curl_cfg_esc(s) {
+	let v = replace('' + (s ?? ''), /[\r\n]/g, '');
+	v = replace(v, /\\/g, '\\\\');
 	return replace(v, /"/g, '\\"');
+}
+
+function self_pid_str() {
+	let raw = readfile('/proc/self/stat');
+	if (raw) {
+		let m = match(raw, /^([0-9]+)/);
+		if (m)
+			return m[1];
+	}
+	return '0';
+}
+
+function write_secret_file(path, content) {
+	let fp = open(path, 'w', 384); // 0o600
+	if (!fp)
+		return false;
+	let w = fp.write(content);
+	fp.close();
+	if (w == null) {
+		unlink(path);
+		return false;
+	}
+	return true;
 }
 
 function has_cmd(name) {
@@ -1861,80 +2036,79 @@ export function send_webhook_alert(cfg, event_code, title, detail, c_override, o
 		};
 	}
 
-	// Feishu HMAC-SHA256 signing when secret is configured
+	// Pure-ucode Feishu HMAC-SHA256 signing (zero openssl-util dep, zero secret on argv)
 	if (wh.type == 'feishu' && length(wh.secret) > 0) {
-		if (!has_cmd('openssl')) {
-			return {
-				ok: false,
-				error: '飞书加签需要安装 openssl-util',
-				source: wh.source,
-				type: wh.type
-			};
-		}
 		let ts_str = '' + time();
-		let str_to_sign = ts_str + '\n' + wh.secret;
-		let sign_cmd = 'printf "" | openssl dgst -sha256 -hmac ' + shell_sq(str_to_sign) + ' -binary | openssl base64 -A';
-		let sign = trim(run_cmd_out(sign_cmd));
-		if (length(sign) == 0) {
-			return {
-				ok: false,
-				error: '飞书 HMAC-SHA256 加签计算失败',
-				source: wh.source,
-				type: wh.type
-			};
-		}
 		payload.timestamp = ts_str;
-		payload.sign = sign;
+		payload.sign = hmac_sha256_b64(ts_str + '\n' + wh.secret, '');
 	}
 
-	let rdir = ensure_run_dir();
-	_wh_seq++;
-	let uniq = sprintf('%d_%d', time(), _wh_seq);
-	let tmp_body = rdir + '/wh_body_' + uniq + '.json';
-	let tmp_cfg = rdir + '/wh_cfg_' + uniq + '.curl';
-	let async_mode = !!(opts && opts.async);
 	let use_curl = has_cmd('curl');
 	let use_uclient = !use_curl && has_cmd('uclient-fetch');
 	if (!use_curl && !use_uclient) {
 		return { ok: false, error: '未找到 curl 或 uclient-fetch，无法发送 Webhook', source: wh.source, type: wh.type };
 	}
+	if (use_uclient && wh.type == 'custom' && length(wh.secret) > 0) {
+		return { ok: false, error: '未安装 curl，无法发送带 Bearer 认证头的自定义 Webhook', source: wh.source, type: wh.type };
+	}
+
+	let rdir = ensure_run_dir();
+	_wh_seq++;
+	let uniq = sprintf('%s_%d_%d', self_pid_str(), time(), _wh_seq);
+	let tmp_body = rdir + '/wh_body_' + uniq + '.json';
+	let tmp_cfg = rdir + '/wh_cfg_' + uniq + '.curl';
+	let async_mode = !!(opts && opts.async);
 
 	let body_json = sprintf('%J', payload);
-	let cfg_lines = [
-		'url = "' + curl_cfg_esc(wh.url) + '"',
-		'request = "POST"',
-		'header = "Content-Type: application/json"',
-		'data-binary = "@' + curl_cfg_esc(tmp_body) + '"',
-		'connect-timeout = 5',
-		'max-time = 10',
-		'silent',
-		'show-error',
-		'fail'
-	];
-	if (wh.type == 'custom' && length(wh.secret) > 0)
-		push(cfg_lines, 'header = "Authorization: Bearer ' + curl_cfg_esc(wh.secret) + '"');
-	let cfg_text = join('\n', cfg_lines) + '\n';
+	if (!write_secret_file(tmp_body, body_json)) {
+		return { ok: false, error: '无法写入 Webhook 临时载荷文件', source: wh.source, type: wh.type };
+	}
 
-	// Write payload and curl -K config strictly inside umask 077 subshell with trap cleanup
+	if (use_curl) {
+		let cfg_lines = [
+			'url = "' + curl_cfg_esc(wh.url) + '"',
+			'request = "POST"',
+			'header = "Content-Type: application/json"',
+			'data-binary = "@' + curl_cfg_esc(tmp_body) + '"',
+			'connect-timeout = 5',
+			'max-time = 10',
+			'silent',
+			'show-error',
+			'fail'
+		];
+		if (wh.type == 'custom' && length(wh.secret) > 0)
+			push(cfg_lines, 'header = "Authorization: Bearer ' + curl_cfg_esc(wh.secret) + '"');
+		let cfg_text = join('\n', cfg_lines) + '\n';
+		if (!write_secret_file(tmp_cfg, cfg_text)) {
+			unlink(tmp_body);
+			return { ok: false, error: '无法写入 curl 临时配置文件', source: wh.source, type: wh.type };
+		}
+	}
+
+	// Never interpolate body_json, cfg_text, or secrets into sh -c argv; subshell only sees 0600 file paths
 	let sh_script = 'umask 077; '
 		+ 'BODY=' + shell_sq(tmp_body) + '; CFG=' + shell_sq(tmp_cfg) + '; '
-		+ 'trap \'rm -f "$BODY" "$CFG"\' EXIT HUP INT TERM; '
-		+ 'printf \'%s\' ' + shell_sq(body_json) + ' > "$BODY" || exit 2; ';
+		+ 'trap \'rm -f "$BODY" "$CFG"\' EXIT HUP INT TERM; ';
 	if (use_curl) {
-		sh_script += 'printf \'%s\' ' + shell_sq(cfg_text) + ' > "$CFG" || exit 3; '
-			+ 'curl -K "$CFG" >/dev/null 2>&1';
+		sh_script += 'curl -K "$CFG" >/dev/null 2>&1';
 	} else {
 		sh_script += 'uclient-fetch -q -T 10 --post-file="$BODY" -O /dev/null ' + shell_sq(wh.url) + ' >/dev/null 2>&1';
 	}
 
 	if (async_mode) {
 		let p = popen('(' + sh_script + ') </dev/null >/dev/null 2>&1 &', 'r');
-		if (p)
-			p.close();
+		if (!p) {
+			unlink(tmp_body);
+			unlink(tmp_cfg);
+			return { ok: false, error: '无法启动异步 Webhook 进程', source: wh.source, type: wh.type };
+		}
+		p.close();
 		return { ok: true, async: true, source: wh.source, type: wh.type, fallback: use_uclient ? 'uclient-fetch' : 'curl' };
 	}
 
 	let rc = system([ 'sh', '-c', sh_script ]);
+	unlink(tmp_body);
+	unlink(tmp_cfg);
 	if (rc != 0)
 		return { ok: false, error: 'Webhook 推送失败 (exit ' + rc + ')', source: wh.source, type: wh.type };
 

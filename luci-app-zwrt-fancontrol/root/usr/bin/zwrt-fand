@@ -66,7 +66,8 @@ while (running) {
 	let now = time();
 	let seq = core.read_cmd_seq();
 	let seq_changed = (seq != last_seq);
-	let forced = wake_flag || seq_changed;
+	let woke = wake_flag;
+	let forced = woke || seq_changed;
 
 	if (seq_changed)
 		last_seq = seq;
@@ -111,7 +112,7 @@ while (running) {
 			core.clear_temp_override(true);
 	}
 
-	if (seq_changed || wake_flag || length(last_cfg_signature) == 0)
+	if (seq_changed || woke || length(last_cfg_signature) == 0)
 		cfg = core.load_config();
 	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d|%d|%d',
 		cfg.mode, cfg.manual_duty, cfg.curve_mode,

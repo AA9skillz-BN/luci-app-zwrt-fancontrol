@@ -46,6 +46,7 @@ let ctrl = {
 	ema_temp: null,
 	stall_streak: 0,
 	stall_recover_ts: 0,
+	spin_start_ts: 0,
 	prev_crit_active: false,
 	prev_stall_detected: false,
 	last_crit_wh_ts: 0,
@@ -57,9 +58,9 @@ let ctrl = {
 	override_label: ''
 };
 
-let init_cfg = core.load_config();
-core.log_event(init_cfg, 2, sprintf('zwrt-fand v%s 启动 (pid=%d, driver=%s, curve=%s)',
-	core.VERSION, pid, init_cfg.driver, init_cfg.curve_mode));
+let cfg = core.load_config();
+core.log_event(cfg, 2, sprintf('zwrt-fand v%s 启动 (pid=%d, driver=%s, curve=%s)',
+	core.VERSION, pid, cfg.driver, cfg.curve_mode));
 
 while (running) {
 	let now = time();
@@ -110,12 +111,14 @@ while (running) {
 			core.clear_temp_override(true);
 	}
 
-	let cfg = core.load_config();
-	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d',
+	if (seq_changed || wake_flag || length(last_cfg_signature) == 0)
+		cfg = core.load_config();
+	let sig = sprintf('%s|%d|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d|%d|%d',
 		cfg.mode, cfg.manual_duty, cfg.curve_mode,
 		core.format_curve_points(cfg.curve_points), cfg.hysteresis, cfg.min_hold,
 		cfg.night_quiet_enable ? 1 : 0, cfg.night_start, cfg.night_end, cfg.night_max_duty,
-		cfg.ramp_step || 0, cfg.temp_ema_alpha || 0, cfg.agg_mode || 'max', cfg.modem_temp_offset || 0);
+		cfg.ramp_step || 0, cfg.temp_ema_alpha || 0, cfg.agg_mode || 'max', cfg.modem_temp_offset || 0,
+		cfg.pwm_invert ? 1 : 0, cfg.min_spin_duty || 0);
 
 	if (sig != last_cfg_signature) {
 		if (length(last_cfg_signature) > 0) {
@@ -140,7 +143,7 @@ while (running) {
 		let sensors = core.discover_and_read_sensors(cfg, modem_cache, now);
 
 		// Sync initial written duty from hardware on first pass
-		let hw_before = core.read_adapter_state(adapter);
+		let hw_before = core.read_adapter_state(adapter, cfg);
 		if (ctrl.last_written_duty == null && hw_before.duty != null)
 			ctrl.last_written_duty = hw_before.duty;
 
@@ -153,7 +156,7 @@ while (running) {
 				kickstart_active = true;
 				core.log_event(cfg, 2, sprintf('触发启动防停转脉冲：PWM %d 持续 %ds -> 目标 %d',
 					cfg.kickstart_duty, cfg.kickstart_sec, decision.target_duty));
-				core.write_adapter_duty(adapter, cfg.kickstart_duty);
+				core.write_adapter_duty(adapter, cfg.kickstart_duty, cfg);
 				core.write_state({
 					pid: pid,
 					ts: now,
@@ -187,13 +190,16 @@ while (running) {
 			}
 
 			if (running) {
-				write_res = core.write_adapter_duty(adapter, decision.target_duty);
+				let prev_written = ctrl.last_written_duty;
+				write_res = core.write_adapter_duty(adapter, decision.target_duty, cfg);
 				if (!write_res.ok) {
 					core.log_event(cfg, 1, write_res.error || '风扇写入失败');
 				} else {
-					if (ctrl.last_written_duty != decision.target_duty) {
+					if ((prev_written == null || prev_written === 0) && decision.target_duty > 0)
+						ctrl.spin_start_ts = time();
+					if (prev_written != decision.target_duty) {
 						core.log_event(cfg, 2, sprintf('调速 PWM %s -> %d (%d%%) [%s]',
-							ctrl.last_written_duty == null ? 'init' : ('' + ctrl.last_written_duty),
+							prev_written == null ? 'init' : ('' + prev_written),
 							decision.target_duty, core.duty_to_pct(decision.target_duty), decision.reason));
 					}
 					ctrl.last_written_duty = decision.target_duty;
@@ -205,19 +211,22 @@ while (running) {
 		let cur_rpm = write_res.rpm != null ? write_res.rpm : hw_before.rpm;
 		let state_ts = time();
 
-		// Tachometer stall detection & one-shot kickstart rescue (only when board has RPM tach)
+		// Tachometer stall detection & one-shot kickstart rescue (only on regular non-forced ticks past spin-up grace)
 		let stall_detected = false;
+		let grace_sec = ((cfg.kickstart_sec || 2) + 3) > 5 ? ((cfg.kickstart_sec || 2) + 3) : 5;
+		let past_grace = (state_ts - (ctrl.spin_start_ts || started_ts)) >= grace_sec;
 		if (adapter && adapter.rpm_path && cur_duty != null && cur_duty >= 64 && cur_rpm === 0) {
-			ctrl.stall_streak = (ctrl.stall_streak || 0) + 1;
+			if (!forced && past_grace)
+				ctrl.stall_streak = (ctrl.stall_streak || 0) + 1;
 			if (ctrl.stall_streak >= 3) {
 				stall_detected = true;
 				if ((state_ts - (ctrl.stall_recover_ts || 0)) >= 60) {
 					ctrl.stall_recover_ts = state_ts;
 					core.log_event(cfg, 1, sprintf('检测到风扇疑似堵转 (PWM %d 但 0 RPM)，尝试高压脉冲脱困', cur_duty));
 					if (adapter.writable) {
-						core.write_adapter_duty(adapter, cfg.kickstart_duty || 255);
+						core.write_adapter_duty(adapter, cfg.kickstart_duty || 255, cfg);
 						sleep(1500);
-						let rescue_res = core.write_adapter_duty(adapter, cur_duty);
+						let rescue_res = core.write_adapter_duty(adapter, cur_duty, cfg);
 						if (rescue_res.rpm != null)
 							cur_rpm = rescue_res.rpm;
 						if (cur_rpm > 0) {
@@ -284,11 +293,24 @@ while (running) {
 					'fan_overheat',
 					'【ZWRT 风扇高温守护告警】',
 					sprintf('热源 %s 达到 %.1f°C（阈值 %d°C），风扇已强制 100%% 全速散热，请检查风道与负载！',
-						sensors.dominant_name || 'SoC', ct, cfg.temp_crit)
+						sensors.dominant_name || 'SoC', ct, cfg.temp_crit),
+					null,
+					{ async: true }
 				);
 				core.log_event(cfg, wh_res.ok ? 2 : 1, wh_res.ok
-					? ('已推送高温守护 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
-					: ('高温 Webhook 告警推送失败：' + (wh_res.error || 'unknown')));
+					? ('已异步派发高温守护 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
+					: ('高温 Webhook 告警派发失败：' + (wh_res.error || 'unknown')));
+			} else if (ctrl.prev_crit_active && !decision.crit_active) {
+				let ct_now = sensors.raw_peak_temp != null ? sensors.raw_peak_temp : (sensors.peak_temp ?? 0.0);
+				core.send_webhook_alert(
+					cfg,
+					'fan_overheat_resolved',
+					'【ZWRT 风扇高温守护已解除】',
+					sprintf('热源 %s 已回落至 %.1f°C，风扇恢复常规智能温控。', sensors.dominant_name || 'SoC', ct_now),
+					null,
+					{ async: true }
+				);
+				core.log_event(cfg, 2, '已异步派发高温守护恢复 Webhook 通知');
 			}
 			if (stall_detected && (state_ts - (ctrl.last_stall_wh_ts || 0)) >= 600) {
 				ctrl.last_stall_wh_ts = state_ts;
@@ -297,11 +319,23 @@ while (running) {
 					'fan_stall',
 					'【ZWRT 风扇疑似堵转告警】',
 					sprintf('当前 PWM %d (%d%%) 但测速读数为 0 RPM，高压脱困脉冲后仍未恢复，请检查风扇扇叶与供电！',
-						cur_duty ?? 0, core.duty_to_pct(cur_duty) ?? 0)
+						cur_duty ?? 0, core.duty_to_pct(cur_duty) ?? 0),
+					null,
+					{ async: true }
 				);
 				core.log_event(cfg, wh_res.ok ? 2 : 1, wh_res.ok
-					? ('已推送风扇堵转 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
-					: ('堵转 Webhook 告警推送失败：' + (wh_res.error || 'unknown')));
+					? ('已异步派发风扇堵转 Webhook 告警 (' + wh_res.source + '/' + wh_res.type + ')')
+					: ('堵转 Webhook 告警派发失败：' + (wh_res.error || 'unknown')));
+			} else if (ctrl.prev_stall_detected && !stall_detected) {
+				core.send_webhook_alert(
+					cfg,
+					'fan_stall_resolved',
+					'【ZWRT 风扇堵转已恢复】',
+					sprintf('风扇转速已恢复正常（%s RPM，PWM %d）。', cur_rpm != null ? ('' + cur_rpm) : '正常', cur_duty ?? 0),
+					null,
+					{ async: true }
+				);
+				core.log_event(cfg, 2, '已异步派发风扇堵转恢复 Webhook 通知');
 			}
 		}
 
@@ -318,5 +352,5 @@ let exit_cfg = core.load_config();
 let exit_adapters = core.detect_adapters();
 let exit_adapter = core.select_adapter(exit_cfg, exit_adapters, core.board_info());
 if (exit_adapter && exit_adapter.writable)
-	core.write_adapter_duty(exit_adapter, exit_cfg.stop_duty);
+	core.write_adapter_duty(exit_adapter, exit_cfg.stop_duty, exit_cfg);
 core.log_event(exit_cfg, 2, sprintf('zwrt-fand 安全退出，保持保底占空比 PWM %d', exit_cfg.stop_duty));

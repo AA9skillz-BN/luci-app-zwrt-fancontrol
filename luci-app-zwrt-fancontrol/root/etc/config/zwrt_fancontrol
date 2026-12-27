@@ -23,6 +23,8 @@ config fan 'main'
 	option driver_path ''
 	option fan_gpio '540'
 	option fan_freq '15000'
+	option pwm_invert '0'
+	option min_spin_duty '0'
 
 	# 采样、防抖与启动防停转脉冲
 	option poll_interval '5'

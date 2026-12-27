@@ -12,7 +12,7 @@ function apply_immediate_if_stopped(cfg) {
 		let adapters = core.detect_adapters();
 		let adapter = core.select_adapter(cfg, adapters, core.board_info());
 		if (adapter && adapter.writable)
-			core.write_adapter_duty(adapter, cfg.manual_duty);
+			core.write_adapter_duty(adapter, cfg.manual_duty, cfg);
 	}
 }
 
@@ -225,7 +225,9 @@ return {
 				let cfg = core.load_config();
 				let safe_cfg = {};
 				for (let k in cfg)
-					safe_cfg[k] = (k == 'webhook_secret') ? '' : cfg[k];
+					safe_cfg[k] = (k == 'webhook_secret' || k == 'webhook_url') ? '' : cfg[k];
+				safe_cfg.webhook_secret_set = length(cfg.webhook_secret || '') > 0;
+				safe_cfg.webhook_url_set = length(cfg.webhook_url || '') > 0;
 				return {
 					ok: true,
 					schema: 1,

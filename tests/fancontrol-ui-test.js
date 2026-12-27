@@ -21,6 +21,15 @@ assert(!source.includes('#333') && !source.includes('#e6e6e6'), 'overview.js mus
 assert(source.includes("'require ui';"), 'overview.js must require LuCI ui');
 assert(source.includes('ui.showModal('), 'overview.js must use ui.showModal for destructive confirmations');
 assert(source.includes('luci.zwrt_fancontrol'), 'overview.js must call native luci.zwrt_fancontrol ubus object');
+assert(source.includes('?v=1.5.0'), 'overview.js must bump CSS cache-busting query to ?v=1.5.0');
+assert(source.includes('document.hidden'), 'overview.js must pause 3s polling when document.hidden');
+assert(source.includes('pointercancel'), 'overview.js must clean up curve drag on pointercancel');
+assert(source.includes("s.category") && !source.includes("s.group"), 'overview.js must match s.category === modem instead of s.group');
+assert(source.includes('pwm_invert'), 'overview.js must expose pwm_invert toggle');
+assert(source.includes('min_spin_duty'), 'overview.js must expose min_spin_duty input');
+assert(source.includes('clear_webhook_url'), 'overview.js must support clear_webhook_url');
+assert(source.includes('clear_webhook_secret'), 'overview.js must support clear_webhook_secret');
+assert(source.includes('exportHistoryCsv') || source.includes('text/csv'), 'overview.js must support exporting history CSV');
 
 // Behavioral execution inside a lightweight DOM + LuCI sandbox
 const rpcResponses = {
@@ -37,7 +46,8 @@ const rpcResponses = {
 			kickstart_enable: true, kickstart_duty: 200, kickstart_sec: 2,
 			temp_crit: 95, crit_guard: true, fail_duty: 255, fail_count: 3, stop_duty: 64,
 			modem_enable: true, slow_interval: 30, disabled_sensors: [], log_level: 1,
-			webhook_enable: true, webhook_reuse_fm350: true, webhook_type: 'feishu', webhook_url: '', webhook_secret: '', webhook_secret_set: false
+			webhook_enable: true, webhook_reuse_fm350: true, webhook_type: 'feishu', webhook_url: '', webhook_url_set: true, webhook_url_masked: 'https://open.feishu.cn/open-apis/bot/v2/hook/****', webhook_secret: '', webhook_secret_set: false,
+			pwm_invert: false, min_spin_duty: 0
 		},
 		webhook_resolved: { ready: true, source: 'fm350', type: 'feishu' },
 		daily_stats: {
@@ -175,6 +185,8 @@ const sandbox = {
 		removeEventListener: function() {}
 	},
 	document: {
+		hidden: false,
+		activeElement: null,
 		head: makeNode('head'),
 		body: makeNode('body'),
 		querySelector: function() { return null; },
@@ -287,6 +299,34 @@ assert(linear.line.includes('M 20.0 64.0 L 35.0 64.0 L 50.0 128.0 L 68.0 192.0 L
 	const rpmPill = findAll(root, function(n) { return n.textContent && n.textContent.includes('RPM') && n.style.display !== 'none'; })
 		.filter(function(n) { return !n.textContent.includes('测速针脚'); });
 	assert.strictEqual(rpmPill.length, 0, 'RPM pill must stay hidden when board lacks fan*_input tach');
+
+	// Verify RF-4: saving 0 values (night_max_duty=0, stop_duty=0) sends 0, NOT fallback defaults (128/64)
+	const stopIn = findAll(root, function(n) { return n.attrs && n.attrs['data-cfg-key'] === 'stop_duty'; })[0];
+	const nightMaxIn = findAll(root, function(n) { return n.attrs && n.attrs['data-cfg-key'] === 'night_max_duty'; })[0];
+	const saveBtn = findAll(root, function(n) { return n.attrs && n.attrs['data-save-cfg'] === '1'; })[0];
+	assert(stopIn && nightMaxIn && saveBtn, 'stop_duty, night_max_duty inputs and page-level save button must exist');
+	stopIn.value = '0';
+	stopIn.dispatch('change');
+	nightMaxIn.value = '0';
+	nightMaxIn.dispatch('change');
+	const beforeSave = rpcCalls.length;
+	saveBtn.dispatch('click');
+	await new Promise(function(r) { setTimeout(r, 20); });
+	const saveCall = rpcCalls.slice(beforeSave).find(function(c) { return c.method === 'set_config'; });
+	assert(saveCall && saveCall.args[0], 'clicking save must invoke set_config');
+	assert.strictEqual(saveCall.args[0].stop_duty, 0, 'stop_duty=0 must persist as 0, got: ' + saveCall.args[0].stop_duty);
+	assert.strictEqual(saveCall.args[0].night_max_duty, 0, 'night_max_duty=0 must persist as 0, got: ' + saveCall.args[0].night_max_duty);
+
+	// Verify 3s poll skips when document.hidden === true
+	const callsBeforeHiddenPoll = rpcCalls.length;
+	sandbox.document.hidden = true;
+	await pollCallbacks[0]();
+	assert.strictEqual(rpcCalls.length, callsBeforeHiddenPoll, 'poll must skip RPCs when document.hidden is true');
+	sandbox.document.hidden = false;
+
+	// Verify CSV export button exists
+	const csvBtn = findAll(root, function(n) { return n.attrs && n.attrs['data-export-csv'] === '1'; })[0];
+	assert(csvBtn, 'export history CSV button must exist');
 
 	console.log('zwrt-fancontrol UI behavioral & contract tests passed');
 })().catch(function(err) {

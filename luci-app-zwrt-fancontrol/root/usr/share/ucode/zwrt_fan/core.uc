@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { cursor } from 'uci';
 
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 export const CONFIG_PKG = 'zwrt_fancontrol';
 export const CONFIG_SEC = 'main';
 
@@ -251,6 +251,8 @@ export function default_config() {
 		driver_path: '',
 		fan_gpio: 540,
 		fan_freq: 15000,
+		pwm_invert: false,
+		min_spin_duty: 0,
 		poll_interval: 5,
 		hysteresis: 4,
 		min_hold: 60,
@@ -309,6 +311,32 @@ function is_valid_webhook_url(u) {
 
 function has_crlf(s) {
 	return index(s, '\n') >= 0 || index(s, '\r') >= 0;
+}
+
+export function mask_webhook_url(u) {
+	if (type(u) != 'string' || length(u) == 0)
+		return '';
+	let scheme_end = index(u, '://');
+	if (scheme_end < 0)
+		return '****';
+	let rest = substr(u, scheme_end + 3);
+	let q = index(rest, '?');
+	let has_q = q >= 0;
+	let path_part = has_q ? substr(rest, 0, q) : rest;
+	let slash = index(path_part, '/');
+	if (slash < 0)
+		return substr(u, 0, scheme_end + 3) + path_part + (has_q ? '?****' : '');
+	let host = substr(path_part, 0, slash);
+	let p = substr(path_part, slash);
+	let segs = split(p, '/');
+	let masked_segs = [];
+	for (let i = 0; i < length(segs); i++) {
+		if (i == length(segs) - 1 && length(segs[i]) > 0)
+			push(masked_segs, '****');
+		else
+			push(masked_segs, segs[i]);
+	}
+	return substr(u, 0, scheme_end + 3) + host + join('/', masked_segs) + (has_q ? '?****' : '');
 }
 
 export function load_config(c_override) {
@@ -382,6 +410,8 @@ export function load_config(c_override) {
 
 	cfg.fan_gpio = clamp(parse_int(get('fan_gpio'), cfg.fan_gpio), 0, 2048);
 	cfg.fan_freq = clamp(parse_int(get('fan_freq'), cfg.fan_freq), 256, 100000);
+	cfg.pwm_invert = parse_bool(get('pwm_invert'), cfg.pwm_invert);
+	cfg.min_spin_duty = clamp(parse_int(get('min_spin_duty'), cfg.min_spin_duty), 0, 200);
 	cfg.poll_interval = clamp(parse_int(get('poll_interval'), cfg.poll_interval), 2, 60);
 	cfg.hysteresis = clamp(parse_int(get('hysteresis'), cfg.hysteresis), 0, 20);
 	cfg.min_hold = clamp(parse_int(get('min_hold'), cfg.min_hold), 0, 600);
@@ -481,6 +511,7 @@ export function validate_config_patch(patch, base) {
 	let int_rules = [
 		[ 'fan_gpio', 0, 2048, 'GPIO 编号' ],
 		[ 'fan_freq', 256, 100000, '软 PWM 周期(μs)' ],
+		[ 'min_spin_duty', 0, 200, '最低起转占空比(PWM)' ],
 		[ 'poll_interval', 2, 60, '采样周期(秒)' ],
 		[ 'hysteresis', 0, 20, '防抖迟滞(°C)' ],
 		[ 'min_hold', 0, 600, '最小保持时间(秒)' ],
@@ -509,7 +540,7 @@ export function validate_config_patch(patch, base) {
 		}
 	}
 
-	for (let bk in [ 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable', 'webhook_enable', 'webhook_reuse_fm350' ]) {
+	for (let bk in [ 'pwm_invert', 'kickstart_enable', 'crit_guard', 'modem_enable', 'night_quiet_enable', 'webhook_enable', 'webhook_reuse_fm350' ]) {
 		if (bk in patch)
 			cfg[bk] = parse_bool(patch[bk], cfg[bk]);
 	}
@@ -521,18 +552,26 @@ export function validate_config_patch(patch, base) {
 		cfg.webhook_type = wt;
 	}
 
-	if ('webhook_url' in patch) {
+	if (parse_bool(patch.clear_webhook_url, false)) {
+		cfg.webhook_url = '';
+	} else if ('webhook_url' in patch) {
 		let wu = trim('' + (patch.webhook_url ?? ''));
-		if (length(wu) > 0 && !is_valid_webhook_url(wu))
-			return { ok: false, error: 'Webhook URL 须以 http:// 或 https:// 开头且不含空白字符' };
-		cfg.webhook_url = wu;
+		if (length(wu) > 0) {
+			if (!is_valid_webhook_url(wu))
+				return { ok: false, error: 'Webhook URL 须以 http:// 或 https:// 开头且不含空白字符' };
+			cfg.webhook_url = wu;
+		}
 	}
 
-	if ('webhook_secret' in patch) {
+	if (parse_bool(patch.clear_webhook_secret, false)) {
+		cfg.webhook_secret = '';
+	} else if ('webhook_secret' in patch) {
 		let ws = trim('' + (patch.webhook_secret ?? ''));
-		if (length(ws) > 256 || has_crlf(ws))
-			return { ok: false, error: 'Webhook 密钥长度不能超过 256 且不能包含换行符' };
-		cfg.webhook_secret = ws;
+		if (length(ws) > 0) {
+			if (length(ws) > 256 || has_crlf(ws))
+				return { ok: false, error: 'Webhook 密钥长度不能超过 256 且不能包含换行符' };
+			cfg.webhook_secret = ws;
+		}
 	}
 
 	if ('agg_mode' in patch) {
@@ -580,6 +619,8 @@ export function save_config(cfg, c_override) {
 	c.set(CONFIG_PKG, CONFIG_SEC, 'driver_path', cfg.driver_path || '');
 	c.set(CONFIG_PKG, CONFIG_SEC, 'fan_gpio', '' + int(cfg.fan_gpio));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'fan_freq', '' + int(cfg.fan_freq));
+	c.set(CONFIG_PKG, CONFIG_SEC, 'pwm_invert', cfg.pwm_invert ? '1' : '0');
+	c.set(CONFIG_PKG, CONFIG_SEC, 'min_spin_duty', '' + int(cfg.min_spin_duty || 0));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'poll_interval', '' + int(cfg.poll_interval));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'hysteresis', '' + int(cfg.hysteresis));
 	c.set(CONFIG_PKG, CONFIG_SEC, 'min_hold', '' + int(cfg.min_hold));
@@ -858,7 +899,7 @@ export function detect_driver_warnings(adapters, active) {
 	return warns;
 }
 
-export function read_adapter_state(adapter) {
+export function read_adapter_state(adapter, cfg_or_invert) {
 	if (!adapter) {
 		return {
 			raw: null,
@@ -868,22 +909,24 @@ export function read_adapter_state(adapter) {
 			pwm_enable: null
 		};
 	}
+	let invert = (type(cfg_or_invert) == 'object') ? !!cfg_or_invert.pwm_invert : !!cfg_or_invert;
 	let raw = parse_int(read_trim(sys_path(adapter.path)), null);
-	let duty = null;
+	let hw_duty = null;
 	if (raw != null) {
 		if (adapter.type == 'hwmon' || adapter.type == 'softpwm') {
-			duty = clamp(raw, 0, 255);
+			hw_duty = clamp(raw, 0, 255);
 		} else if (adapter.type == 'cooling') {
 			let mx = adapter.max_raw > 0 ? adapter.max_raw : 1;
-			duty = clamp(int((raw * 255 + int(mx / 2)) / mx), 0, 255);
+			hw_duty = clamp(int((raw * 255 + int(mx / 2)) / mx), 0, 255);
 		} else if (adapter.type == 'pwmchip') {
 			let period = adapter.period_path ? parse_int(read_trim(sys_path(adapter.period_path)), 0) : adapter.max_raw;
 			if (period > 255)
-				duty = clamp(int((raw * 255 + int(period / 2)) / period), 0, 255);
+				hw_duty = clamp(int((raw * 255 + int(period / 2)) / period), 0, 255);
 			else
-				duty = clamp(raw, 0, 255);
+				hw_duty = clamp(raw, 0, 255);
 		}
 	}
+	let duty = (hw_duty != null) ? (invert ? (255 - hw_duty) : hw_duty) : null;
 	let rpm = null;
 	if (adapter.rpm_path) {
 		let r = parse_int(read_trim(sys_path(adapter.rpm_path)), null);
@@ -903,13 +946,15 @@ export function read_adapter_state(adapter) {
 	};
 }
 
-export function write_adapter_duty(adapter, duty) {
+export function write_adapter_duty(adapter, duty, cfg_or_invert) {
 	let target = clamp(int(duty), 0, 255);
+	let invert = (type(cfg_or_invert) == 'object') ? !!cfg_or_invert.pwm_invert : !!cfg_or_invert;
 	if (!adapter)
 		return { ok: false, error: '无可用风扇驱动接口', target_duty: target, actual_duty: null, readback_ok: false };
 
+	let hw_duty = invert ? (255 - target) : target;
 	let full_path = sys_path(adapter.path);
-	let raw_to_write = target;
+	let raw_to_write = hw_duty;
 
 	if (adapter.type == 'hwmon') {
 		if (adapter.enable_path) {
@@ -918,24 +963,23 @@ export function write_adapter_duty(adapter, duty) {
 			if (cur_en != null && cur_en != 1 && access(en_full, 'w') == true)
 				writefile(en_full, '1\n');
 		}
-		raw_to_write = target;
+		raw_to_write = hw_duty;
 	} else if (adapter.type == 'softpwm') {
-		raw_to_write = target;
+		raw_to_write = hw_duty;
 	} else if (adapter.type == 'cooling') {
 		let mx = adapter.max_raw > 0 ? adapter.max_raw : 1;
-		raw_to_write = clamp(int((target * mx + 127) / 255), 0, mx);
+		raw_to_write = clamp(int((hw_duty * mx + 127) / 255), 0, mx);
 	} else if (adapter.type == 'pwmchip') {
+		// Strict sysfs pwmchip order: period (already valid or set) -> duty_cycle -> enable
 		let period = adapter.period_path ? parse_int(read_trim(sys_path(adapter.period_path)), 0) : adapter.max_raw;
-		if (period > 255)
-			raw_to_write = clamp(int((target * period + 127) / 255), 0, period);
-		else
-			raw_to_write = target;
-		if (adapter.enable_path) {
-			let en_full = sys_path(adapter.enable_path);
-			let cur_en = parse_int(read_trim(en_full), null);
-			if (cur_en == 0 && access(en_full, 'w') == true)
-				writefile(en_full, '1\n');
+		if (period <= 0 && adapter.period_path && access(sys_path(adapter.period_path), 'w') == true) {
+			period = 40000;
+			writefile(sys_path(adapter.period_path), sprintf('%d\n', period));
 		}
+		if (period > 255)
+			raw_to_write = clamp(int((hw_duty * period + 127) / 255), 0, period);
+		else
+			raw_to_write = hw_duty;
 	}
 
 	if (writefile(full_path, sprintf('%d\n', raw_to_write)) == null) {
@@ -948,7 +992,14 @@ export function write_adapter_duty(adapter, duty) {
 		};
 	}
 
-	let rb = read_adapter_state(adapter);
+	if (adapter.type == 'pwmchip' && adapter.enable_path) {
+		let en_full = sys_path(adapter.enable_path);
+		let cur_en = parse_int(read_trim(en_full), null);
+		if (cur_en == 0 && access(en_full, 'w') == true)
+			writefile(en_full, '1\n');
+	}
+
+	let rb = read_adapter_state(adapter, invert);
 	let diff = (rb.raw != null) ? (rb.raw - raw_to_write) : 999;
 	if (diff < 0)
 		diff = -diff;
@@ -1007,7 +1058,7 @@ function validate_temp_reading(temp_c) {
 		return { valid: false, reason: '读取失败' };
 	if (temp_c == 0)
 		return { valid: false, reason: '读数为 0°C（传感器未校准或未接线，已排除仲裁）' };
-	if (temp_c < 1.0)
+	if (temp_c < -40.0)
 		return { valid: false, reason: '读数异常偏低（已排除仲裁）' };
 	if (temp_c > 150.0)
 		return { valid: false, reason: '读数超出有效量程（已排除仲裁）' };
@@ -1032,28 +1083,55 @@ function read_modem_temp_live() {
 			return { found: true, source: 'mock', temp_c: normalize_temp_c(v) };
 	}
 
+	// 1. Zero-fork FM350 exported temperature file (/tmp/zwrt-fm350-temp)
+	let fm_temp_raw = read_trim(sys_path('/tmp/zwrt-fm350-temp'));
+	if (fm_temp_raw != null && length(fm_temp_raw) > 0) {
+		let v = parse_num(fm_temp_raw, null);
+		if (v != null)
+			return { found: true, source: 'fm350d', temp_c: normalize_temp_c(v) };
+	}
+
+	// 2. Zero-fork FM350 rpcd cache (/tmp/fm350.cache.status: line 1 epoch timestamp + JSON body)
+	let fm_cache = readfile(sys_path('/tmp/fm350.cache.status'));
+	if (fm_cache != null && length(fm_cache) > 0) {
+		let body = '' + fm_cache;
+		let nl = index(body, '\n');
+		if (nl >= 0 && match(substr(body, 0, nl), /^[0-9]+$/))
+			body = substr(body, nl + 1);
+		let parsed = parse_json_safe(body, null);
+		let tobj = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature : null;
+		if (tobj) {
+			let num = parse_num(tobj.peak ?? tobj.modem, null);
+			if (num != null)
+				return { found: true, source: 'fm350d', temp_c: normalize_temp_c(num) };
+		}
+	}
+
 	// Skip host external commands when running against a virtualized sys_root
 	if (length(sys_root()) > 0)
 		return { found: false, source: null, temp_c: null };
 
-	// 1. fm350d (AP3000M & Fibocom FM350-GL)
+	// 3. fm350d CLI fallback (only if cache files absent)
 	if (access('/usr/sbin/fm350d', 'x') == true || access('/usr/bin/fm350d', 'x') == true) {
 		let raw = run_cmd_out('timeout 3 fm350d status 2>/dev/null');
 		let parsed = parse_json_safe(raw, null);
-		let t = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature.modem : null;
+		let tobj = parsed && parsed.status && parsed.status.temperature ? parsed.status.temperature : null;
+		let t = tobj ? (tobj.peak ?? tobj.modem) : null;
 		let num = parse_num(t, null);
 		if (num != null)
 			return { found: true, source: 'fm350d', temp_c: normalize_temp_c(num) };
 		return { found: true, source: 'fm350d', temp_c: null };
 	}
 
-	// 2. ubus modem_ctrl fallback (other 5G CPE plugins)
-	let mraw = run_cmd_out('timeout 2 ubus call modem_ctrl info 2>/dev/null');
-	if (length(trim(mraw)) > 0) {
-		let mp = parse_json_safe(mraw, null);
-		if (mp) {
-			let num = parse_num(mp.temperature ?? mp.temp ?? mp.modem_temp, null);
-			return { found: true, source: 'modem_ctrl', temp_c: num != null ? normalize_temp_c(num) : null };
+	// 4. ubus modem_ctrl fallback (only when modem_ctrl service is actually installed)
+	if (stat('/etc/init.d/modem_ctrl') != null) {
+		let mraw = run_cmd_out('timeout 2 ubus call modem_ctrl info 2>/dev/null');
+		if (length(trim(mraw)) > 0) {
+			let mp = parse_json_safe(mraw, null);
+			if (mp) {
+				let num = parse_num(mp.temperature ?? mp.temp ?? mp.modem_temp, null);
+				return { found: true, source: 'modem_ctrl', temp_c: num != null ? normalize_temp_c(num) : null };
+			}
 		}
 	}
 
@@ -1069,7 +1147,7 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 	let sensors = [];
 	let seen_norm = {};
 
-	// 1. hwmon temperature inputs
+	// 1. hwmon temperature inputs (device-indexed unique IDs + legacy unindexed disabled_sensors compat)
 	let hw_root = sys_path('/sys/class/hwmon');
 	let hw_dirs = lsdir(hw_root) || [];
 	sort(hw_dirs);
@@ -1092,8 +1170,9 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 			let cls = classify_sensor(hw_name, label, idx);
 			let nk = norm_key(hw_name);
 			seen_norm[nk] = true;
-			let id = 'hwmon:' + nk + ':temp' + idx;
-			let en = !disabled[id];
+			let id = 'hwmon:' + h + ':' + nk + ':temp' + idx;
+			let legacy_id = 'hwmon:' + nk + ':temp' + idx;
+			let en = !disabled[id] && !disabled[legacy_id];
 			push(sensors, {
 				id: id,
 				name: cls.display,
@@ -1109,7 +1188,7 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 		}
 	}
 
-	// 2. thermal_zone sensors (deduplicated against hwmon)
+	// 2. thermal_zone sensors (deduplicated against hwmon, zone-indexed unique IDs + legacy compat)
 	let th_root = sys_path('/sys/class/thermal');
 	let th_dirs = lsdir(th_root) || [];
 	sort(th_dirs);
@@ -1125,8 +1204,9 @@ export function discover_and_read_sensors(cfg, modem_cache, now) {
 		let temp_c = normalize_temp_c(raw_val);
 		let check = validate_temp_reading(temp_c);
 		let cls = classify_sensor(ztype, null, 1);
-		let id = 'tz:' + nk;
-		let en = !disabled[id];
+		let id = 'tz:' + td + ':' + nk;
+		let legacy_id = 'tz:' + nk;
+		let en = !disabled[id] && !disabled[legacy_id];
 		push(sensors, {
 			id: id,
 			name: cls.display,
@@ -1300,18 +1380,7 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		band_idx: ctrl.band_idx ?? 0
 	};
 
-	// 1. Hardware self-test / spin-start calibration override
-	if (ctrl.selftest_until && ts < ctrl.selftest_until) {
-		out.target_duty = ctrl.selftest_duty ?? 255;
-		out.mode_effective = 'selftest';
-		out.selftest_active = true;
-		out.selftest_remaining = ctrl.selftest_until - ts;
-		out.reason = sprintf('硬件试转测试中 · %d%%（剩余 %ds）', duty_to_pct(out.target_duty), out.selftest_remaining);
-		ctrl.last_duty = out.target_duty;
-		return out;
-	}
-
-	// 2. Critical thermal guard (always uses RAW un-smoothed temp; overrides manual, night quiet & ramp!)
+	// 1. Critical thermal guard FIRST (always uses RAW un-smoothed temp; preempts selftest, override, manual, night quiet & ramp!)
 	let crit_t = (summary.raw_peak_temp != null) ? summary.raw_peak_temp : summary.peak_temp;
 	if (cfg.crit_guard && crit_t != null && crit_t >= cfg.temp_crit) {
 		out.target_duty = 255;
@@ -1325,17 +1394,30 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		return out;
 	}
 
-	// Release critical latch only after cooling below temp_crit - hysteresis
+	// Release critical latch ONLY when a valid reading cools below temp_crit - hysteresis (never release on transient null!)
 	if (ctrl.crit_latched) {
 		let release_t = cfg.temp_crit - (cfg.hysteresis > 0 ? cfg.hysteresis : 2);
-		if (crit_t != null && crit_t > release_t) {
+		if (crit_t == null || crit_t > release_t) {
 			out.target_duty = 255;
 			out.mode_effective = 'crit_guard';
 			out.crit_active = true;
-			out.reason = sprintf('高温守护维持中（降至 %d°C 以下恢复）', release_t);
+			out.reason = (crit_t == null)
+				? '高温守护维持中（等待有效降温读数，保持全速）'
+				: sprintf('高温守护维持中（降至 %d°C 以下恢复）', release_t);
 			return out;
 		}
 		ctrl.crit_latched = false;
+	}
+
+	// 2. Hardware self-test / spin-start calibration override (strictly below Critical Thermal Guard)
+	if (ctrl.selftest_until && ts < ctrl.selftest_until) {
+		out.target_duty = ctrl.selftest_duty ?? 255;
+		out.mode_effective = 'selftest';
+		out.selftest_active = true;
+		out.selftest_remaining = ctrl.selftest_until - ts;
+		out.reason = sprintf('硬件试转测试中 · %d%%（剩余 %ds）', duty_to_pct(out.target_duty), out.selftest_remaining);
+		ctrl.last_duty = out.target_duty;
+		return out;
 	}
 
 	// 3. Temporary Boost / Quiet countdown override (never overrides Critical Thermal Guard above)
@@ -1483,12 +1565,35 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 		}
 	}
 
+	// 5b-2. Optional min_spin_duty deadband hysteresis (auto curve only; bypasses manual/override/selftest/crit_guard)
+	let min_spin = clamp(parse_int(cfg.min_spin_duty, 0), 0, 200);
+	if (min_spin > 0 && out.target_duty > 0 && out.target_duty < min_spin) {
+		let prev_w = ctrl.last_written_duty;
+		if (prev_w == null || prev_w === 0) {
+			out.target_duty = 0;
+			out.reason = out.reason + sprintf(' · 低于起转下限 (<%d%% 保持停转)', duty_to_pct(min_spin));
+		} else {
+			let stop_thresh = int(min_spin * 60 / 100);
+			if (out.target_duty < stop_thresh) {
+				out.target_duty = 0;
+				out.reason = out.reason + ' · 低于停转迟滞归零';
+			} else {
+				out.target_duty = min_spin;
+				out.reason = out.reason + sprintf(' · 维持最低起转 %d%%', duty_to_pct(min_spin));
+			}
+		}
+	}
+
 	// Persist desired post-curve duty before applying slew-rate ramping
 	ctrl.last_duty = out.target_duty;
 
-	// 5c. Optional PWM soft-ramp slew-rate limiter (smooths abrupt acoustic jumps)
+	// 5c. Startup Kickstart check BEFORE ramp_step so soft-ramp never clamps a fresh 0->target kickstart into stall deadzone
+	if (cfg.kickstart_enable && ctrl.last_written_duty === 0 && out.target_duty > 0 && out.target_duty < cfg.kickstart_duty)
+		out.need_kickstart = true;
+
+	// 6. Optional PWM soft-ramp slew-rate limiter (bypassed when need_kickstart is active)
 	let ramp = clamp(parse_int(cfg.ramp_step, 0), 0, 128);
-	if (ramp > 0 && ctrl.last_written_duty != null) {
+	if (ramp > 0 && !out.need_kickstart && ctrl.last_written_duty != null) {
 		let prev_w = ctrl.last_written_duty;
 		if (out.target_duty > prev_w && (out.target_duty - prev_w) > ramp) {
 			out.target_duty = prev_w + ramp;
@@ -1500,10 +1605,6 @@ export function compute_control(cfg, summary, ctrl, now, hour_override) {
 			out.reason = out.reason + sprintf(' · 缓降中 (%d%%)', duty_to_pct(out.target_duty));
 		}
 	}
-
-	// 6. Startup Kickstart anti-stall check
-	if (cfg.kickstart_enable && ctrl.last_written_duty === 0 && out.target_duty > 0 && out.target_duty < cfg.kickstart_duty)
-		out.need_kickstart = true;
 
 	return out;
 }
@@ -1729,13 +1830,28 @@ export function build_webhook_payload(kind, secret, event_code, title, detail) {
 	};
 }
 
-export function send_webhook_alert(cfg, event_code, title, detail, c_override) {
+let _wh_seq = 0;
+
+function shell_sq(s) {
+	return "'" + replace('' + (s ?? ''), /'/g, "'\\''") + "'";
+}
+
+function curl_cfg_esc(s) {
+	let v = replace('' + (s ?? ''), /\\/g, '\\\\');
+	return replace(v, /"/g, '\\"');
+}
+
+function has_cmd(name) {
+	return system([ 'sh', '-c', 'command -v ' + shell_sq(name) + ' >/dev/null 2>&1' ]) == 0;
+}
+
+export function send_webhook_alert(cfg, event_code, title, detail, c_override, opts) {
 	let wh = resolve_webhook_cfg(cfg, c_override);
 	if (length(wh.url) == 0)
 		return { ok: false, error: '未配置 Webhook 地址，且未检测到可复用的 FM350 Webhook 通道' };
 
 	let payload = build_webhook_payload(wh.type, wh.secret, event_code, title, detail);
-	if (length(sys_root()) > 0) {
+	if (length(sys_root()) > 0 && getenv('ZWRT_FAN_EXEC_WH') != '1') {
 		return {
 			ok: true,
 			mock: true,
@@ -1745,27 +1861,84 @@ export function send_webhook_alert(cfg, event_code, title, detail, c_override) {
 		};
 	}
 
-	let tmp_body = ensure_run_dir() + '/wh_payload.json';
-	if (writefile(tmp_body, sprintf('%J', payload)) == null)
-		return { ok: false, error: '无法写入 Webhook 临时载荷文件' };
+	// Feishu HMAC-SHA256 signing when secret is configured
+	if (wh.type == 'feishu' && length(wh.secret) > 0) {
+		if (!has_cmd('openssl')) {
+			return {
+				ok: false,
+				error: '飞书加签需要安装 openssl-util',
+				source: wh.source,
+				type: wh.type
+			};
+		}
+		let ts_str = '' + time();
+		let str_to_sign = ts_str + '\n' + wh.secret;
+		let sign_cmd = 'printf "" | openssl dgst -sha256 -hmac ' + shell_sq(str_to_sign) + ' -binary | openssl base64 -A';
+		let sign = trim(run_cmd_out(sign_cmd));
+		if (length(sign) == 0) {
+			return {
+				ok: false,
+				error: '飞书 HMAC-SHA256 加签计算失败',
+				source: wh.source,
+				type: wh.type
+			};
+		}
+		payload.timestamp = ts_str;
+		payload.sign = sign;
+	}
 
-	let argv = [
-		'curl', '-fsS',
-		'--connect-timeout', '5',
-		'--max-time', '10',
-		'-X', 'POST',
-		'-H', 'Content-Type: application/json'
+	let rdir = ensure_run_dir();
+	_wh_seq++;
+	let uniq = sprintf('%d_%d', time(), _wh_seq);
+	let tmp_body = rdir + '/wh_body_' + uniq + '.json';
+	let tmp_cfg = rdir + '/wh_cfg_' + uniq + '.curl';
+	let async_mode = !!(opts && opts.async);
+	let use_curl = has_cmd('curl');
+	let use_uclient = !use_curl && has_cmd('uclient-fetch');
+	if (!use_curl && !use_uclient) {
+		return { ok: false, error: '未找到 curl 或 uclient-fetch，无法发送 Webhook', source: wh.source, type: wh.type };
+	}
+
+	let body_json = sprintf('%J', payload);
+	let cfg_lines = [
+		'url = "' + curl_cfg_esc(wh.url) + '"',
+		'request = "POST"',
+		'header = "Content-Type: application/json"',
+		'data-binary = "@' + curl_cfg_esc(tmp_body) + '"',
+		'connect-timeout = 5',
+		'max-time = 10',
+		'silent',
+		'show-error',
+		'fail'
 	];
 	if (wh.type == 'custom' && length(wh.secret) > 0)
-		push(argv, '-H', 'Authorization: Bearer ' + wh.secret);
-	push(argv, '--data-binary', '@' + tmp_body, wh.url);
+		push(cfg_lines, 'header = "Authorization: Bearer ' + curl_cfg_esc(wh.secret) + '"');
+	let cfg_text = join('\n', cfg_lines) + '\n';
 
-	let rc = system(argv);
-	unlink(tmp_body);
+	// Write payload and curl -K config strictly inside umask 077 subshell with trap cleanup
+	let sh_script = 'umask 077; '
+		+ 'BODY=' + shell_sq(tmp_body) + '; CFG=' + shell_sq(tmp_cfg) + '; '
+		+ 'trap \'rm -f "$BODY" "$CFG"\' EXIT HUP INT TERM; '
+		+ 'printf \'%s\' ' + shell_sq(body_json) + ' > "$BODY" || exit 2; ';
+	if (use_curl) {
+		sh_script += 'printf \'%s\' ' + shell_sq(cfg_text) + ' > "$CFG" || exit 3; '
+			+ 'curl -K "$CFG" >/dev/null 2>&1';
+	} else {
+		sh_script += 'uclient-fetch -q -T 10 --post-file="$BODY" -O /dev/null ' + shell_sq(wh.url) + ' >/dev/null 2>&1';
+	}
+
+	if (async_mode) {
+		let p = popen('(' + sh_script + ') </dev/null >/dev/null 2>&1 &', 'r');
+		if (p)
+			p.close();
+		return { ok: true, async: true, source: wh.source, type: wh.type, fallback: use_uclient ? 'uclient-fetch' : 'curl' };
+	}
+
+	let rc = system([ 'sh', '-c', sh_script ]);
 	if (rc != 0)
-		return { ok: false, error: 'Webhook 推送失败 (curl exit ' + rc + ')', source: wh.source, type: wh.type };
+		return { ok: false, error: 'Webhook 推送失败 (exit ' + rc + ')', source: wh.source, type: wh.type };
 
-	return { ok: true, source: wh.source, type: wh.type };
+	return { ok: true, source: wh.source, type: wh.type, fallback: use_uclient ? 'uclient-fetch' : 'curl' };
 }
 
 function local_day_key(ts) {
@@ -1861,7 +2034,7 @@ export function build_status(c_override) {
 
 	let st = read_state();
 	let daemon_running = is_daemon_alive(st, now);
-	let live_hw = read_adapter_state(active);
+	let live_hw = read_adapter_state(active, cfg);
 
 	// Prefer fresh daemon snapshot if alive (< 30s), otherwise probe live sensors directly
 	let sensors_summary;
@@ -1893,8 +2066,10 @@ export function build_status(c_override) {
 	let wh_resolved = resolve_webhook_cfg(cfg, c_override);
 	let pub_cfg = {};
 	for (let k in cfg)
-		pub_cfg[k] = (k == 'webhook_secret') ? '' : cfg[k];
+		pub_cfg[k] = (k == 'webhook_secret' || k == 'webhook_url') ? '' : cfg[k];
 	pub_cfg.webhook_secret_set = length(cfg.webhook_secret || '') > 0;
+	pub_cfg.webhook_url_set = length(cfg.webhook_url || '') > 0;
+	pub_cfg.webhook_url_masked = mask_webhook_url(cfg.webhook_url || '');
 
 	return {
 		version: VERSION,

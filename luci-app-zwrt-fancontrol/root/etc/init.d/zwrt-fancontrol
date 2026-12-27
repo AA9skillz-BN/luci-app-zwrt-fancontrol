@@ -101,18 +101,71 @@ load_softpwm_driver() {
 }
 
 apply_stop_duty_all() {
-	local duty="$1" pwm en_path cdev ctype max_st target_st
+	local duty="$1" invert="0" hw_duty drv_path pwm en_path cdev ctype max_st target_st pc pdir period raw_dc
+	config_get invert main pwm_invert "0"
+	config_get drv_path main driver_path ""
+	if [ "$invert" = "1" ]; then
+		hw_duty=$((255 - duty))
+	else
+		hw_duty="$duty"
+	fi
+
+	# 1. Explicit user driver_path if writable
+	if [ -n "$drv_path" ] && [ -w "$drv_path" ]; then
+		case "$drv_path" in
+			/sys/class/pwm/*/duty_cycle)
+				pdir="${drv_path%/duty_cycle}"
+				period=$(cat "$pdir/period" 2>/dev/null || echo 0)
+				case "$period" in ''|*[!0-9]*) period=0 ;; esac
+				if [ "$period" -gt 255 ]; then
+					raw_dc=$(( (hw_duty * period + 127) / 255 ))
+					printf '%s\n' "$raw_dc" > "$drv_path" 2>/dev/null || true
+					[ -w "$pdir/enable" ] && printf '1\n' > "$pdir/enable" 2>/dev/null || true
+				fi
+				;;
+			/sys/class/hwmon/*/pwm*)
+				en_path="${drv_path}_enable"
+				[ -w "$en_path" ] && [ "$(cat "$en_path" 2>/dev/null)" != "1" ] && printf '1\n' > "$en_path" 2>/dev/null || true
+				printf '%s\n' "$hw_duty" > "$drv_path" 2>/dev/null || true
+				;;
+			*)
+				printf '%s\n' "$hw_duty" > "$drv_path" 2>/dev/null || true
+				;;
+		esac
+	fi
+
+	# 2. hwmon PWM
 	pwm=$(find_hwmon_pwm || true)
 	if [ -n "$pwm" ] && [ -w "$pwm" ]; then
 		en_path="${pwm}_enable"
 		if [ -w "$en_path" ] && [ "$(cat "$en_path" 2>/dev/null)" != "1" ]; then
 			printf '1\n' > "$en_path" 2>/dev/null || true
 		fi
-		printf '%s\n' "$duty" > "$pwm" 2>/dev/null || true
+		printf '%s\n' "$hw_duty" > "$pwm" 2>/dev/null || true
 	fi
+
+	# 3. soft-PWM /sys/kernel/duty_cycle
 	if [ -w "$DUTY_PATH" ]; then
-		printf '%s\n' "$duty" > "$DUTY_PATH" 2>/dev/null || true
+		printf '%s\n' "$hw_duty" > "$DUTY_PATH" 2>/dev/null || true
 	fi
+
+	# 4. sysfs pwmchip (strict order: period -> duty_cycle -> enable)
+	if [ -z "$pwm" ] && [ ! -w "$DUTY_PATH" ]; then
+		for pc in /sys/class/pwm/pwmchip*/pwm[0-9]*/duty_cycle; do
+			[ -w "$pc" ] || continue
+			pdir="${pc%/duty_cycle}"
+			period=$(cat "$pdir/period" 2>/dev/null || echo 0)
+			case "$period" in ''|*[!0-9]*) continue ;; esac
+			if [ "$period" -gt 255 ]; then
+				raw_dc=$(( (hw_duty * period + 127) / 255 ))
+				printf '%s\n' "$raw_dc" > "$pc" 2>/dev/null || true
+				[ -w "$pdir/enable" ] && [ "$(cat "$pdir/enable" 2>/dev/null)" = "0" ] && printf '1\n' > "$pdir/enable" 2>/dev/null || true
+			fi
+			break
+		done
+	fi
+
+	# 5. thermal cooling_device fallback
 	if [ -z "$pwm" ] && [ ! -w "$DUTY_PATH" ]; then
 		for cdev in /sys/class/thermal/cooling_device*; do
 			[ -w "$cdev/cur_state" ] || continue
@@ -124,7 +177,7 @@ apply_stop_duty_all() {
 						''|*[!0-9]*) continue ;;
 					esac
 					if [ "$max_st" -gt 0 ]; then
-						target_st=$(( (duty * max_st + 127) / 255 ))
+						target_st=$(( (hw_duty * max_st + 127) / 255 ))
 						[ "$target_st" -gt "$max_st" ] && target_st="$max_st"
 						printf '%s\n' "$target_st" > "$cdev/cur_state" 2>/dev/null || true
 					fi
@@ -184,7 +237,7 @@ stop_service() {
 }
 
 reload_service() {
-	local enabled
+	local enabled prev next tmp_seq
 	mkdir -p "$RUN_DIR"
 	config_load "$CONFIG_NAME"
 	config_get enabled main enabled "1"
@@ -192,7 +245,11 @@ reload_service() {
 		stop
 		return 0
 	fi
-	date +%s > "$RUN_DIR/cmd.seq" 2>/dev/null || printf '1\n' > "$RUN_DIR/cmd.seq"
+	prev=$(cat "$RUN_DIR/cmd.seq" 2>/dev/null || echo 0)
+	case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+	next=$((prev + 1))
+	tmp_seq="$RUN_DIR/cmd.seq.tmp.$$"
+	printf '%d\n' "$next" > "$tmp_seq" 2>/dev/null && mv -f "$tmp_seq" "$RUN_DIR/cmd.seq" 2>/dev/null || rm -f "$tmp_seq"
 	if pgrep -f "$DAEMON" >/dev/null 2>&1; then
 		procd_send_signal "$PROGRAM" "" USR1 2>/dev/null || true
 		log_msg "signaled running daemon for hot reload"

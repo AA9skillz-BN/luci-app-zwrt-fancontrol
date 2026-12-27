@@ -50,7 +50,7 @@ class PackageContractTests(unittest.TestCase):
         # Main package is universal (PKGARCH:=all) and does NOT hard-depend on kmod-airpi-gpio-fan
         mk = (PKG / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-fancontrol", mk)
-        self.assertIn("PKG_VERSION:=1.4.0", mk)
+        self.assertIn("PKG_VERSION:=1.5.0", mk)
         self.assertIn("PKGARCH:=all", mk)
         depends_lines = [ln for ln in mk.splitlines() if "DEPENDS:=" in ln]
         self.assertTrue(depends_lines)
@@ -89,6 +89,10 @@ class PackageContractTests(unittest.TestCase):
             with self.subTest(ucode_file=path.name):
                 src = path.read_text(encoding="utf-8")
                 self.assertNotRegex(src, r"/[^/\n]*\\x00[^/\n]*/", f"{path.name} must not use NUL byte inside regex literal")
+                self.assertNotIn("(?:", src, f"{path.name} must not use PCRE non-capturing groups")
+                self.assertNotRegex(src, r"/[^/\n]*\[[^\]]*\\[sdw]", f"{path.name} must not use \\s/\\d/\\w inside [...]")
+                for js_meth in (".toUpperCase(", ".toLowerCase(", ".startsWith(", ".endsWith(", ".includes("):
+                    self.assertNotIn(js_meth, src, f"{path.name} must not use JS string method {js_meth}")
 
     def test_default_uci_preserves_ap3000m_tuned_baseline(self):
         cfg = (PKG / "root/etc/config/zwrt_fancontrol").read_text(encoding="utf-8")
@@ -101,9 +105,46 @@ class PackageContractTests(unittest.TestCase):
             "option min_hold '60'",
             "option stop_duty '64'",
             "option temp_crit '95'",
+            "option pwm_invert '0'",
+            "option min_spin_duty '0'",
             "option log_level '1'",
         ):
             self.assertIn(needle, cfg)
+
+    def test_v150_init_cli_daemon_and_kmod_contracts(self):
+        init_src = (PKG / "root/etc/init.d/zwrt-fancontrol").read_text(encoding="utf-8")
+        self.assertIn("cmd.seq.tmp", init_src, "init.d must write cmd.seq atomically via tmp+mv")
+        self.assertIn("pwmchip", init_src)
+        self.assertIn("apply_stop_duty_all", init_src)
+        self.assertIn("driver_path", init_src)
+        self.assertIn("pwm_invert", init_src)
+
+        fand_src = (PKG / "root/usr/bin/zwrt-fand").read_text(encoding="utf-8")
+        self.assertIn("fan_overheat_resolved", fand_src)
+        self.assertIn("fan_stall_resolved", fand_src)
+        self.assertIn("async: true", fand_src)
+        self.assertIn("!forced", fand_src)
+
+        fanctl_src = (PKG / "root/usr/bin/zwrt-fanctl").read_text(encoding="utf-8")
+        self.assertIn("clear_temp_override(true)", fanctl_src)
+        self.assertIn("daily_stats", fanctl_src)
+
+        airpi_src = (PKG / "root/usr/bin/airpi-fanctl").read_text(encoding="utf-8")
+        self.assertIn("临时覆写", airpi_src)
+
+        core_src = (PKG / "root/usr/share/ucode/zwrt_fan/core.uc").read_text(encoding="utf-8")
+        self.assertIn("VERSION = '1.5.0'", core_src)
+        self.assertIn("umask 077", core_src)
+        self.assertIn("curl -K", core_src)
+        self.assertIn("飞书加签需要安装 openssl-util", core_src)
+        self.assertNotIn("wh_payload.json", core_src, "must not use fixed shared wh_payload.json path")
+
+        kmod_src = (KMOD / "src/airpi-gpio-fan.c").read_text(encoding="utf-8")
+        self.assertIn("cycle_set", kmod_src)
+        self.assertIn("period_set", kmod_src)
+        self.assertIn("module_param_cb(cycle", kmod_src)
+        self.assertIn("module_param_cb(period", kmod_src)
+        self.assertIn("fan_apply_output_locked", kmod_src)
 
     def test_frontend_css_and_js_behavioral_suite(self):
         js_path = PKG / "htdocs/luci-static/resources/view/zwrt-fancontrol/overview.js"
@@ -256,10 +297,10 @@ assert(rb.duty == 192 && rb.pwm_enable == 1 && rb.rpm == null);
 // 2. Sensor discovery deduplicates thermal_zone0 cpu-thermal, filters 0°C cpu_thermal, includes modem 44.5°C
 let sum = core.discover_and_read_sensors(cfg, {}, 1000);
 assert(sum.total_count == 5, 'expected 5 sensors (mdio, cpu_thermal, phy0, phy1, modem), got ' + sum.total_count);
-assert(sum.peak_temp == 68.0 && sum.dominant_id == 'hwmon:mt7915_phy1:temp1');
+assert(sum.peak_temp == 68.0 && sum.dominant_id == 'hwmon:hwmon4:mt7915_phy1:temp1');
 let cpu_s = null;
 for (let s in sum.sensors) {
-	if (s.id == 'hwmon:cpu_thermal:temp1') cpu_s = s;
+	if (s.id == 'hwmon:hwmon1:cpu_thermal:temp1') cpu_s = s;
 }
 assert(cpu_s != null && cpu_s.temp_c == 0.0 && cpu_s.valid == false && cpu_s.active == false);
 
@@ -477,6 +518,141 @@ print('ucode core engine verified\n');
             })
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("ucode core engine verified", res.stdout)
+
+    def test_v150_thermal_safety_min_spin_pwm_invert_and_webhooks(self):
+        with tempfile.TemporaryDirectory() as sys_tmp, tempfile.TemporaryDirectory() as run_tmp:
+            sys_root = Path(sys_tmp)
+            write_lf(sys_root / "tmp/sysinfo/board_name", "generic,x86\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/name", "pwmfan\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/pwm1", "128\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon0/pwm1_enable", "1\n")
+            # Duplicate hwmon names (two nvme drives) & duplicate thermal zones (two acpitz) + sub-zero winter temp (-15°C)
+            write_lf(sys_root / "sys/class/hwmon/hwmon1/name", "nvme\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon1/temp1_input", "-15000\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon2/name", "nvme\n")
+            write_lf(sys_root / "sys/class/hwmon/hwmon2/temp1_input", "42000\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone0/type", "acpitz\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone0/temp", "38000\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone1/type", "acpitz\n")
+            write_lf(sys_root / "sys/class/thermal/thermal_zone1/temp", "46000\n")
+            # Zero-fork FM350 cache file with leading epoch timestamp line + JSON
+            write_lf(
+                sys_root / "tmp/fm350.cache.status",
+                '1735000000\n{"ok":true,"status":{"temperature":{"peak":53.5,"modem":49.0}}}\n',
+            )
+
+            script = r'''
+import * as core from 'zwrt_fan.core';
+
+// 1. Sub-zero winter temp (-15°C) is valid, 0.0°C and -45°C are rejected
+let cfg = core.default_config();
+let sum = core.discover_and_read_sensors(cfg, {}, 1000);
+let ids = {};
+let nvme_cold = null, modem_s = null;
+for (let s in sum.sensors) {
+	assert(!ids[s.id], 'duplicate sensor id: ' + s.id);
+	ids[s.id] = s;
+	if (s.id == 'hwmon:hwmon1:nvme:temp1') nvme_cold = s;
+	if (s.id == 'modem:5g') modem_s = s;
+}
+assert(ids['hwmon:hwmon1:nvme:temp1'] && ids['hwmon:hwmon2:nvme:temp1'], 'duplicate hwmon names must have distinct indexed IDs');
+assert(ids['tz:thermal_zone0:acpitz'] && ids['tz:thermal_zone1:acpitz'], 'duplicate tz names must have distinct indexed IDs');
+assert(nvme_cold.temp_c == -15.0 && nvme_cold.valid == true && nvme_cold.active == true, 'sub-zero -15C must be valid');
+assert(modem_s != null && modem_s.temp_c == 53.5, 'zero-fork fm350.cache.status must read peak=53.5, got ' + (modem_s ? modem_s.temp_c : 'null'));
+
+// Legacy unindexed disabled_sensors entry still disables matching sensor
+let lcfg = core.default_config();
+lcfg.disabled_sensors = ['hwmon:nvme:temp1', 'tz:acpitz'];
+let lsum = core.discover_and_read_sensors(lcfg, {}, 1000);
+for (let s in lsum.sensors) {
+	if (s.hw_name == 'nvme' || s.hw_name == 'acpitz')
+		assert(s.enabled == false && s.active == false, 'legacy disabled_sensors must match ' + s.id);
+}
+
+// 2. RF-4: crit_latched holds 255 on transient null sensor read & crit_guard preempts low-duty selftest
+let cctrl = { last_duty: 128, last_written_duty: 128, last_change_ts: 1000, band_idx: null, fail_streak: 0, crit_latched: false, selftest_until: 5000, selftest_duty: 51 };
+let cr1 = core.compute_control(cfg, { peak_temp: 96.0, raw_peak_temp: 96.0 }, cctrl, 2000);
+assert(cr1.crit_active == true && cr1.target_duty == 255 && cr1.mode_effective == 'crit_guard', 'crit_guard must preempt low-duty selftest');
+assert(cctrl.crit_latched == true);
+// Transient null read must NOT clear crit_latched
+let cr2 = core.compute_control(cfg, { peak_temp: null, raw_peak_temp: null }, cctrl, 2005);
+assert(cr2.crit_active == true && cr2.target_duty == 255 && cctrl.crit_latched == true, 'null read must keep crit_latched at 255');
+// Valid cooled reading below temp_crit - hysteresis releases latch
+let cr3 = core.compute_control(cfg, { peak_temp: 90.0, raw_peak_temp: 90.0 }, cctrl, 2010);
+assert(cr3.crit_active == false && cctrl.crit_latched == false);
+
+// 3. RF-4: need_kickstart from 0 bypasses ramp_step downward clamp
+let kcfg = core.default_config();
+kcfg.ramp_step = 16;
+kcfg.kickstart_enable = true;
+kcfg.kickstart_duty = 200;
+let kctrl = { last_duty: 0, last_written_duty: 0, last_change_ts: 1000, band_idx: null, fail_streak: 0, crit_latched: false };
+let kr = core.compute_control(kcfg, { peak_temp: 50.0, raw_peak_temp: 50.0 }, kctrl, 2000);
+assert(kr.need_kickstart == true && kr.target_duty == 128 && kr.ramping == false, 'kickstart must bypass ramp_step clamp, got duty=' + kr.target_duty);
+
+// 4. RF-4: min_spin_duty deadband hysteresis (auto mode only)
+let mcfg = core.default_config();
+mcfg.min_spin_duty = 80;
+mcfg.hysteresis = 0;
+mcfg.min_hold = 0;
+mcfg.curve_points = [{ t: 30, d: 0 }, { t: 50, d: 60 }, { t: 70, d: 120 }, { t: 90, d: 255 }];
+// Stopped (last_written_duty=0), target=60 (<80) -> holds 0
+let ms1_ctrl = { last_duty: 0, last_written_duty: 0, last_change_ts: 0, band_idx: null, fail_streak: 0, crit_latched: false };
+let ms1 = core.compute_control(mcfg, { peak_temp: 50.0, raw_peak_temp: 50.0 }, ms1_ctrl, 1000);
+assert(ms1.target_duty == 0, 'stopped fan below min_spin_duty must stay 0, got ' + ms1.target_duty);
+// Spinning (last_written_duty=100), target=60 (between 0.6*80=48 and 80) -> floors at 80
+let ms2_ctrl = { last_duty: 100, last_written_duty: 100, last_change_ts: 0, band_idx: null, fail_streak: 0, crit_latched: false };
+let ms2 = core.compute_control(mcfg, { peak_temp: 50.0, raw_peak_temp: 50.0 }, ms2_ctrl, 1005);
+assert(ms2.target_duty == 80, 'spinning fan in deadband must floor at 80, got ' + ms2.target_duty);
+// Spinning, target=30 (< 0.6*80=48) -> drops cleanly to 0
+let ms3 = core.compute_control(mcfg, { peak_temp: 40.0, raw_peak_temp: 40.0 }, ms2_ctrl, 1010);
+assert(ms3.target_duty == 0, 'spinning fan below 0.6*min_spin_duty must drop to 0, got ' + ms3.target_duty);
+// Manual mode bypasses min_spin_duty (allows low-speed testing)
+mcfg.mode = 'manual';
+mcfg.manual_duty = 40;
+let ms4 = core.compute_control(mcfg, { peak_temp: 50.0, raw_peak_temp: 50.0 }, ms1_ctrl, 1015);
+assert(ms4.target_duty == 40, 'manual mode must bypass min_spin_duty');
+
+// 5. pwm_invert writes 255-duty to hardware while keeping semantic actual_duty
+let icfg = core.default_config();
+icfg.pwm_invert = true;
+let adapters = core.detect_adapters();
+let act = core.select_adapter(icfg, adapters, core.board_info());
+let iwr = core.write_adapter_duty(act, 64, icfg);
+assert(iwr.ok == true && iwr.written_raw == 191 && iwr.actual_duty == 64 && iwr.readback_ok == true, 'pwm_invert must write 191 and readback semantic 64');
+
+// 6. RF-3: webhook_url/webhook_secret preserve-on-empty & explicit clear_* + status masking
+let base_wh = core.default_config();
+base_wh.webhook_url = 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-xyz';
+base_wh.webhook_secret = 'topsecret123';
+let keep_wh = core.validate_config_patch({ webhook_url: '', webhook_secret: '', log_level: 2 }, base_wh);
+assert(keep_wh.ok == true && keep_wh.cfg.webhook_url == base_wh.webhook_url && keep_wh.cfg.webhook_secret == 'topsecret123', 'empty submission must preserve stored URL and secret');
+let clr_wh = core.validate_config_patch({ clear_webhook_url: true, clear_webhook_secret: true }, base_wh);
+assert(clr_wh.ok == true && clr_wh.cfg.webhook_url == '' && clr_wh.cfg.webhook_secret == '', 'clear_* flags must clear stored URL and secret');
+
+// Status masks webhook_url and preserves webhook_secret_set
+let mock_uci = {
+	get: function(pkg, sec, opt) {
+		if (pkg == 'zwrt_fancontrol' && sec == 'main') {
+			if (opt == 'webhook_url') return 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-xyz';
+			if (opt == 'webhook_secret') return 'topsecret123';
+		}
+		return null;
+	}
+};
+let bst = core.build_status(mock_uci);
+assert(bst.config.webhook_url == '' && bst.config.webhook_url_set == true, 'status must mask webhook_url');
+assert(bst.config.webhook_url_masked != '' && index(bst.config.webhook_url_masked, 'secret-token-xyz') < 0, 'masked URL must not expose token');
+assert(bst.config.webhook_secret == '' && bst.config.webhook_secret_set == true, 'status must preserve webhook_secret_set');
+
+print('v150_engine_ok\n');
+'''
+            res = self.run_ucode(script, env_extra={
+                "ZWRT_FAN_SYS_ROOT": sys_root.as_posix(),
+                "ZWRT_FAN_RUN_DIR": run_tmp,
+            })
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("v150_engine_ok", res.stdout)
 
     def test_ap3000m_16g_softpwm_and_x86_tach_and_pwmchip_adapters(self):
         with tempfile.TemporaryDirectory() as sys_tmp, tempfile.TemporaryDirectory() as run_tmp:

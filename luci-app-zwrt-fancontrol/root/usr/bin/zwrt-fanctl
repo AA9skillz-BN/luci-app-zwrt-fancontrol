@@ -39,6 +39,16 @@ if (cmd == 'status') {
 	print(sprintf('最高热源: %s%s\n',
 		st.thermal.peak_temp != null ? sprintf('%.1f°C', st.thermal.peak_temp) : '无有效读数',
 		st.thermal.dominant_name ? (' (' + st.thermal.dominant_name + ')') : ''));
+	if (st.fan.override_active && st.fan.override_remaining > 0)
+		print(sprintf('临时覆写: %s (PWM %s, 剩余 %ds)\n',
+			st.fan.override_label || '临时调速',
+			st.fan.override_duty != null ? ('' + st.fan.override_duty) : '—',
+			st.fan.override_remaining));
+	if (st.daily_stats && st.daily_stats.samples > 0)
+		print(sprintf('今日摘要: 峰值 %s · 平均 %s%% · 高温 %d 次 · 堵转 %d 次 (%d 采样)\n',
+			st.daily_stats.peak_temp != null ? sprintf('%.1f°C', st.daily_stats.peak_temp) : '—',
+			st.daily_stats.avg_duty_pct != null ? ('' + st.daily_stats.avg_duty_pct) : '—',
+			st.daily_stats.crit_events || 0, st.daily_stats.stall_events || 0, st.daily_stats.samples));
 	if (st.active_adapter)
 		print(sprintf('硬件接口: [%s] %s (%s)\n', st.active_adapter.type, st.active_adapter.name, st.active_adapter.path));
 	for (let w in st.warnings)
@@ -52,6 +62,7 @@ if (cmd == 'mode') {
 	if (target == 'auto') {
 		cfg.mode = 'auto';
 		core.save_config(cfg);
+		core.clear_temp_override(true);
 		core.signal_daemon_wake();
 		print('已切换为智能温控模式\n');
 		exit(0);
@@ -65,6 +76,7 @@ if (cmd == 'mode') {
 		cfg.mode = 'manual';
 		cfg.manual_duty = duty;
 		core.save_config(cfg);
+		core.clear_temp_override(true);
 		core.signal_daemon_wake();
 		print(sprintf('已切换为手动转速：PWM %d (%d%%)\n', duty, core.duty_to_pct(duty)));
 		exit(0);
@@ -89,6 +101,7 @@ if (cmd == 'preset') {
 	cfg.min_hold = p.min_hold;
 	cfg.kickstart_enable = p.kickstart_enable;
 	core.save_config(cfg);
+	core.clear_temp_override(true);
 	core.signal_daemon_wake();
 	print(sprintf('已应用预设「%s」\n', p.name));
 	exit(0);

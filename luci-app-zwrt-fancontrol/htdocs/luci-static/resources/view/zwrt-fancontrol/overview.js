@@ -109,7 +109,7 @@ function injectCss() {
 	document.head.appendChild(E('link', {
 		'rel': 'stylesheet',
 		'data-zwrt-fan-css': '1',
-		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.4.0'
+		'href': L.resource('view/zwrt-fancontrol/overview.css') + '?v=1.5.0'
 	}));
 }
 
@@ -132,6 +132,13 @@ function svgEl(tag, attrs, children) {
 
 function clamp(v, lo, hi) {
 	return Math.max(lo, Math.min(hi, v));
+}
+
+function numOr(v, def) {
+	if (v === '' || v === null || v === undefined)
+		return def;
+	var n = Number(v);
+	return Number.isFinite(n) ? Math.trunc(n) : def;
 }
 
 function dutyToPct(duty) {
@@ -366,6 +373,12 @@ return view.extend({
 		var draft = cloneConfig(status.config || {});
 		var draftDirty = false;
 		var webhookSecretDirty = false;
+		var webhookSecretCleared = false;
+		var webhookUrlDirty = false;
+		var webhookUrlCleared = false;
+		var curveDragging = false;
+		var pollInFlight = false;
+		var lastSpinTestDuty = 0;
 		var sliderOpen = (status.config && status.config.mode === 'manual');
 		var sliderDuty = (status.config && status.config.manual_duty != null) ? Number(status.config.manual_duty) : 128;
 		var sliderDragging = false;
@@ -586,12 +599,45 @@ return view.extend({
 			])
 		]);
 
+		function exportHistoryCsv() {
+			var pts = historyData || [];
+			var rows = [ 'timestamp,time_local,peak_temp_c,duty_pwm,duty_pct,rpm' ];
+			pts.forEach(function(p) {
+				var ts = p[0] != null ? String(p[0]) : '';
+				var tLoc = p[0] != null ? fmtClock(p[0]) : '';
+				var tempS = p[1] != null ? (Number(p[1]) / 10.0).toFixed(1) : '';
+				var dutyS = p[2] != null ? String(p[2]) : '';
+				var pctS = p[2] != null ? String(dutyToPct(p[2])) : '';
+				var rpmS = p[3] != null ? String(p[3]) : '';
+				rows.push([ ts, tLoc, tempS, dutyS, pctS, rpmS ].join(','));
+			});
+			var csv = '\uFEFF' + rows.join('\n') + '\n';
+			if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && URL.createObjectURL) {
+				var blob = new Blob([ csv ], { type: 'text/csv;charset=utf-8' });
+				var url = URL.createObjectURL(blob);
+				var a = document.createElement('a');
+				a.href = url;
+				a.download = 'zwrt-fancontrol-history.csv';
+				document.body.appendChild(a);
+				a.click();
+				document.body.removeChild(a);
+				setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+				showToast('已导出温控历史 CSV（共 ' + pts.length + ' 条采样）', 'ok');
+			}
+			return csv;
+		}
+		var btnExportCsv = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button', 'data-export-csv': '1' }, '导出历史 CSV');
+		btnExportCsv.addEventListener('click', exportHistoryCsv);
+
 		var trendCard = E('div', { 'class': 'zfan-card' }, [
 			E('div', { 'class': 'zfan-sec-head' }, [
 				E('h3', { 'class': 'zfan-sec-title' }, '温度与转速趋势'),
-				E('div', { 'class': 'zfan-chart-legend' }, [
-					E('span', {}, [ E('span', { 'class': 'zfan-legend-dot', 'style': 'background:#f97316;' }), '最高温度 (°C)' ]),
-					E('span', {}, [ E('span', { 'class': 'zfan-legend-dot', 'style': 'background:var(--zf-brand);' }), '风扇占空比 (%)' ])
+				E('div', { 'style': 'display:flex; align-items:center; gap:10px; flex-wrap:wrap;' }, [
+					E('div', { 'class': 'zfan-chart-legend' }, [
+						E('span', {}, [ E('span', { 'class': 'zfan-legend-dot', 'style': 'background:#f97316;' }), '最高温度 (°C)' ]),
+						E('span', {}, [ E('span', { 'class': 'zfan-legend-dot', 'style': 'background:var(--zf-brand);' }), '风扇占空比 (%)' ])
+					]),
+					btnExportCsv
 				])
 			]),
 			E('div', { 'class': 'zfan-kpi-strip' }, [
@@ -636,26 +682,27 @@ return view.extend({
 			E('option', { 'value': '50' }, '均衡平滑 (α=0.5 · 推荐)'),
 			E('option', { 'value': '30' }, '强滤波抗尖峰 (α=0.3)')
 		]);
-		selRampStep.addEventListener('change', function() { draft.ramp_step = parseInt(selRampStep.value, 10) || 0; markDirty(); });
-		selEmaAlpha.addEventListener('change', function() { draft.temp_ema_alpha = parseInt(selEmaAlpha.value, 10) || 0; markDirty(); });
+		selRampStep.addEventListener('change', function() { draft.ramp_step = numOr(selRampStep.value, 0); markDirty(); });
+		selEmaAlpha.addEventListener('change', function() { draft.temp_ema_alpha = numOr(selEmaAlpha.value, 0); markDirty(); });
 		var swKick = makeSwitch(true, function(v) { draft.kickstart_enable = v; markDirty(); });
 		var inpKickDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '64', 'max': '255' });
 		var inpKickSec = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '1', 'max': '10' });
+		var inpMinSpin = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '200', 'data-cfg-key': 'min_spin_duty' });
 
 		var swCrit = makeSwitch(true, function(v) { draft.crit_guard = v; markDirty(); renderCurveEditor(); });
 		var inpCritTemp = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '60', 'max': '120' });
 		var inpFailDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
 		var inpFailCount = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '1', 'max': '20' });
-		var inpStopDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
+		var inpStopDuty = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255', 'data-cfg-key': 'stop_duty' });
 		var swNight = makeSwitch(false, function(v) { draft.night_quiet_enable = v; markDirty(); renderCurveEditor(); });
 		var inpNightStart = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '23' });
 		var inpNightEnd = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '23' });
-		var inpNightMax = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255' });
+		var inpNightMax = E('input', { 'class': 'zfan-input', 'type': 'number', 'min': '0', 'max': '255', 'data-cfg-key': 'night_max_duty' });
 
 		var saveDot = E('span', { 'class': 'zfan-save-dot' });
 		var saveStateText = E('span', { 'style': 'font-size:13px; font-weight:600;' }, '配置与设备同步');
 		var btnDiscard = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '放弃未保存更改');
-		var btnSaveCurve = E('button', { 'class': 'zfan-btn zfan-btn-primary', 'type': 'button' }, '保存并立即生效');
+		var btnSaveCurve = E('button', { 'class': 'zfan-btn zfan-btn-primary', 'type': 'button', 'data-save-cfg': '1' }, '保存并立即生效');
 
 		var saveBar = E('div', { 'class': 'zfan-savebar' }, [
 			E('div', { 'class': 'zfan-save-status' }, [ saveDot, saveStateText ]),
@@ -680,6 +727,7 @@ return view.extend({
 		bindNumInput(inpHold, 'min_hold', false);
 		bindNumInput(inpKickDuty, 'kickstart_duty', false);
 		bindNumInput(inpKickSec, 'kickstart_sec', false);
+		bindNumInput(inpMinSpin, 'min_spin_duty', false);
 		bindNumInput(inpCritTemp, 'temp_crit', true);
 		bindNumInput(inpFailDuty, 'fail_duty', false);
 		bindNumInput(inpFailCount, 'fail_count', false);
@@ -732,6 +780,10 @@ return view.extend({
 			draft = cloneConfig(status.config || {});
 			draftDirty = false;
 			webhookSecretDirty = false;
+			webhookSecretCleared = false;
+			webhookUrlDirty = false;
+			webhookUrlCleared = false;
+			clearDirty();
 			syncDraftToControls();
 			showToast('已放弃未保存的编辑内容', 'ok');
 		});
@@ -815,6 +867,13 @@ return view.extend({
 								E('div', { 'class': 'zfan-form-desc' }, 'PWM (64..255) 与脉冲持续秒数 (1..10s)')
 							]),
 							E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:170px;' }, [ inpKickDuty, inpKickSec ])
+						]),
+						E('div', { 'class': 'zfan-form-row' }, [
+							E('div', { 'class': 'zfan-form-info' }, [
+								E('div', { 'class': 'zfan-form-title' }, '最低起转占空比下限 (min_spin_duty)'),
+								E('div', { 'class': 'zfan-form-desc' }, '自动曲线死区迟滞下限 (0=关闭, 1..200)；停转时低于此值保持 0%，转动时托底维持最低转速')
+							]),
+							E('div', { 'class': 'zfan-form-ctrl' }, [ inpMinSpin ])
 						])
 					])
 				]),
@@ -867,8 +926,7 @@ return view.extend({
 						])
 					])
 				])
-			]),
-			saveBar
+			])
 		]);
 
 		// =====================================================================
@@ -937,13 +995,29 @@ return view.extend({
 
 		btnSelftest.addEventListener('click', function() { triggerSpinTest(255, '100% 满速自检'); });
 
+		var swPwmInvert = makeSwitch(false, function(v) { draft.pwm_invert = v; markDirty(); });
+		var btnApplyMinSpin = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button', 'style': 'display:none;' }, '设为最低起转下限');
+		btnApplyMinSpin.addEventListener('click', function() {
+			if (lastSpinTestDuty > 0 && lastSpinTestDuty <= 200) {
+				draft.min_spin_duty = lastSpinTestDuty;
+				inpMinSpin.value = String(lastSpinTestDuty);
+				markDirty();
+				showToast('已将最低起转下限设为 PWM ' + lastSpinTestDuty + '（点击底部保存生效）', 'ok');
+			}
+		});
+
 		var spinTestBtns = [
 			{ duty: 51, label: '20% 起转测试' },
 			{ duty: 77, label: '30% 静音测试' },
 			{ duty: 102, label: '40% 巡航测试' }
 		].map(function(item) {
 			var b = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, item.label);
-			b.addEventListener('click', function() { triggerSpinTest(item.duty, item.label); });
+			b.addEventListener('click', function() {
+				lastSpinTestDuty = item.duty;
+				btnApplyMinSpin.textContent = '将 PWM ' + item.duty + ' 设为起转下限';
+				btnApplyMinSpin.style.display = '';
+				triggerSpinTest(item.duty, item.label);
+			});
 			return b;
 		});
 
@@ -998,28 +1072,47 @@ return view.extend({
 			'type': 'text',
 			'placeholder': 'https://...（留空且开启复用时自动读取 FM350 Webhook）'
 		});
+		var btnClearWhUrl = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '清空 URL');
 		var inpWhSecret = E('input', {
 			'class': 'zfan-input',
 			'type': 'password',
-			'placeholder': '可选 · Custom Bearer 密钥或 Telegram Chat ID'
+			'placeholder': '可选 · 飞书签名密钥 / Custom Bearer / Telegram Chat ID'
 		});
 		var btnClearWhSecret = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button' }, '清空密钥');
 		var btnTestWh = E('button', { 'class': 'zfan-btn zfan-btn-sm', 'type': 'button', 'data-wh-test': '1' }, '发送测试告警');
 		var btnSaveWh = E('button', { 'class': 'zfan-btn zfan-btn-primary zfan-btn-sm', 'type': 'button' }, '保存告警设置');
 
 		selWhType.addEventListener('change', function() { draft.webhook_type = selWhType.value; markDirty(); });
-		inpWhUrl.addEventListener('input', function() { draft.webhook_url = inpWhUrl.value.trim(); markDirty(); });
+		inpWhUrl.addEventListener('input', function() {
+			draft.webhook_url = inpWhUrl.value.trim();
+			webhookUrlDirty = true;
+			webhookUrlCleared = false;
+			markDirty();
+		});
+		btnClearWhUrl.addEventListener('click', function() {
+			draft.webhook_url = '';
+			draft.webhook_url_set = false;
+			draft.webhook_url_masked = '';
+			inpWhUrl.value = '';
+			inpWhUrl.setAttribute('placeholder', 'https://...（留空且开启复用时自动读取 FM350 Webhook）');
+			webhookUrlDirty = false;
+			webhookUrlCleared = true;
+			markDirty();
+			showToast('保存后将清空已存独立 Webhook URL', 'warn');
+		});
 		inpWhSecret.addEventListener('input', function() {
 			draft.webhook_secret = inpWhSecret.value;
 			webhookSecretDirty = true;
+			webhookSecretCleared = false;
 			markDirty();
 		});
 		btnClearWhSecret.addEventListener('click', function() {
 			draft.webhook_secret = '';
 			draft.webhook_secret_set = false;
 			inpWhSecret.value = '';
-			inpWhSecret.setAttribute('placeholder', '可选 · Custom Bearer 密钥或 Telegram Chat ID');
-			webhookSecretDirty = true;
+			inpWhSecret.setAttribute('placeholder', '可选 · 飞书签名密钥 / Custom Bearer / Telegram Chat ID');
+			webhookSecretDirty = false;
+			webhookSecretCleared = true;
 			markDirty();
 			showToast('保存后将清空已存 Webhook 密钥', 'warn');
 		});
@@ -1052,7 +1145,7 @@ return view.extend({
 			E('option', { 'value': '3' }, '3 · 详细调试')
 		]);
 		selLogLevel.addEventListener('change', function() {
-			draft.log_level = parseInt(selLogLevel.value, 10) || 0;
+			draft.log_level = numOr(selLogLevel.value, 1);
 			markDirty();
 		});
 
@@ -1120,6 +1213,11 @@ return view.extend({
 								}
 								ui.hideModal();
 								draftDirty = false;
+								webhookSecretDirty = false;
+								webhookSecretCleared = false;
+								webhookUrlDirty = false;
+								webhookUrlCleared = false;
+								clearDirty();
 								if (r.status)
 									applyStatus(r.status);
 								showToast('配置导入成功并已热生效', 'ok');
@@ -1147,6 +1245,11 @@ return view.extend({
 						return;
 					}
 					draftDirty = false;
+					webhookSecretDirty = false;
+					webhookSecretCleared = false;
+					webhookUrlDirty = false;
+					webhookUrlCleared = false;
+					clearDirty();
 					if (r.status)
 						applyStatus(r.status);
 					showToast('已恢复 ZWRT 默认温控配置', 'ok');
@@ -1168,7 +1271,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zfan-spintest-bar' }, [
 					E('span', { 'class': 'zfan-sec-sub' }, '起转甜点快速试转（5 秒自动恢复，辅助测出最低起转 PWM）：'),
-					E('div', { 'class': 'zfan-actions' }, spinTestBtns)
+					E('div', { 'class': 'zfan-actions' }, spinTestBtns.concat([ btnApplyMinSpin ]))
 				]),
 				E('div', { 'class': 'zfan-form-list' }, [
 					E('div', { 'class': 'zfan-form-row' }, [
@@ -1177,6 +1280,13 @@ return view.extend({
 							E('div', { 'class': 'zfan-form-desc' }, '关闭将停止守护进程并保持停机保底占空比')
 						]),
 						E('div', { 'class': 'zfan-form-ctrl' }, [ swEnabled.node ])
+					]),
+					E('div', { 'class': 'zfan-form-row' }, [
+						E('div', { 'class': 'zfan-form-info' }, [
+							E('div', { 'class': 'zfan-form-title' }, 'PWM 反相输出 (pwm_invert)'),
+							E('div', { 'class': 'zfan-form-desc' }, '适配低电平有效反相风扇主板（写硬件前自动映射 255 - duty，界面仍展示真实转速百分比）')
+						]),
+						E('div', { 'class': 'zfan-form-ctrl' }, [ swPwmInvert.node ])
 					]),
 					E('div', { 'class': 'zfan-form-row' }, [
 						E('div', { 'class': 'zfan-form-info' }, [
@@ -1259,9 +1369,9 @@ return view.extend({
 					E('div', { 'class': 'zfan-form-row' }, [
 						E('div', { 'class': 'zfan-form-info' }, [
 							E('div', { 'class': 'zfan-form-title' }, '独立 Webhook URL（可选）'),
-							E('div', { 'class': 'zfan-form-desc' }, '须以 http:// 或 https:// 开头；留空则按复用策略继承 FM350')
+							E('div', { 'class': 'zfan-form-desc' }, '须以 http:// 或 https:// 开头；已保存 URL 脱敏显示，留空提交保持不变')
 						]),
-						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:320px;' }, [ inpWhUrl ])
+						E('div', { 'class': 'zfan-form-ctrl', 'style': 'width:340px;' }, [ inpWhUrl, btnClearWhUrl ])
 					]),
 					E('div', { 'class': 'zfan-form-row' }, [
 						E('div', { 'class': 'zfan-form-info' }, [
@@ -1434,38 +1544,47 @@ return view.extend({
 				curve_points: clonePoints(draft.curve_points),
 				driver: draft.driver,
 				driver_path: draft.driver_path || '',
-				fan_gpio: parseInt(draft.fan_gpio, 10) || 540,
-				fan_freq: parseInt(draft.fan_freq, 10) || 15000,
-				poll_interval: parseInt(draft.poll_interval, 10) || 5,
-				hysteresis: parseInt(draft.hysteresis, 10) || 0,
-				min_hold: parseInt(draft.min_hold, 10) || 0,
-				ramp_step: parseInt(draft.ramp_step, 10) || 0,
-				temp_ema_alpha: parseInt(draft.temp_ema_alpha, 10) || 0,
+				fan_gpio: numOr(draft.fan_gpio, 540),
+				fan_freq: numOr(draft.fan_freq, 15000),
+				pwm_invert: !!draft.pwm_invert,
+				min_spin_duty: numOr(draft.min_spin_duty, 0),
+				poll_interval: numOr(draft.poll_interval, 5),
+				hysteresis: numOr(draft.hysteresis, 0),
+				min_hold: numOr(draft.min_hold, 0),
+				ramp_step: numOr(draft.ramp_step, 0),
+				temp_ema_alpha: numOr(draft.temp_ema_alpha, 0),
 				kickstart_enable: !!draft.kickstart_enable,
-				kickstart_duty: parseInt(draft.kickstart_duty, 10) || 200,
-				kickstart_sec: parseInt(draft.kickstart_sec, 10) || 2,
-				temp_crit: parseInt(draft.temp_crit, 10) || 95,
+				kickstart_duty: numOr(draft.kickstart_duty, 200),
+				kickstart_sec: numOr(draft.kickstart_sec, 2),
+				temp_crit: numOr(draft.temp_crit, 95),
 				crit_guard: !!draft.crit_guard,
-				fail_duty: parseInt(draft.fail_duty, 10) || 255,
-				fail_count: parseInt(draft.fail_count, 10) || 3,
-				stop_duty: parseInt(draft.stop_duty, 10) || 64,
+				fail_duty: numOr(draft.fail_duty, 255),
+				fail_count: numOr(draft.fail_count, 3),
+				stop_duty: numOr(draft.stop_duty, 64),
 				agg_mode: draft.agg_mode === 'avg' ? 'avg' : 'max',
 				modem_enable: !!draft.modem_enable,
-				modem_temp_offset: parseInt(draft.modem_temp_offset, 10) || 0,
-				slow_interval: parseInt(draft.slow_interval, 10) || 30,
+				modem_temp_offset: numOr(draft.modem_temp_offset, 0),
+				slow_interval: numOr(draft.slow_interval, 30),
 				disabled_sensors: (draft.disabled_sensors || []).slice(),
 				night_quiet_enable: !!draft.night_quiet_enable,
-				night_start: parseInt(draft.night_start, 10) || 0,
-				night_end: parseInt(draft.night_end, 10) || 0,
-				night_max_duty: parseInt(draft.night_max_duty, 10) || 128,
+				night_start: numOr(draft.night_start, 0),
+				night_end: numOr(draft.night_end, 0),
+				night_max_duty: numOr(draft.night_max_duty, 128),
 				webhook_enable: !!draft.webhook_enable,
 				webhook_reuse_fm350: draft.webhook_reuse_fm350 !== false,
 				webhook_type: draft.webhook_type || 'custom',
-				webhook_url: (draft.webhook_url || '').trim(),
-				log_level: parseInt(draft.log_level, 10) || 0
+				log_level: numOr(draft.log_level, 0)
 			};
-			if (webhookSecretDirty)
+			if (webhookUrlCleared) {
+				payload.clear_webhook_url = true;
+			} else if (webhookUrlDirty && (draft.webhook_url || '').trim().length > 0) {
+				payload.webhook_url = (draft.webhook_url || '').trim();
+			}
+			if (webhookSecretCleared) {
+				payload.clear_webhook_secret = true;
+			} else if (webhookSecretDirty && (draft.webhook_secret || '').trim().length > 0) {
 				payload.webhook_secret = (draft.webhook_secret || '').trim();
+			}
 			callSetConfig(payload).then(function(r) {
 				busyAction = false;
 				btnSaveCurve.disabled = false;
@@ -1476,6 +1595,9 @@ return view.extend({
 					return;
 				}
 				webhookSecretDirty = false;
+				webhookSecretCleared = false;
+				webhookUrlDirty = false;
+				webhookUrlCleared = false;
 				clearDirty();
 				if (r.status)
 					applyStatus(r.status);
@@ -1631,36 +1753,41 @@ return view.extend({
 			});
 
 			// Hysteresis shaded corridor + dashed reference curve (shifted left by -hysteresis °C)
-			var hys = clamp(parseInt(draft.hysteresis, 10) || 0, 0, 20);
+			var hys = clamp(numOr(draft.hysteresis, 0), 0, 20);
 			var mainPath = buildCurvePathData(pts, draft.curve_mode, mapX, mapY, tMin, tMax);
+			var hysAreaEl = null, hysLineEl = null;
 			if (hys > 0 && pts.length >= 2) {
 				var hysPts = pts.map(function(p) { return { t: Math.max(tMin, p.t - hys), d: p.d }; });
 				var hysPath = buildCurvePathData(hysPts, draft.curve_mode, mapX, mapY, tMin, tMax);
-				svg.appendChild(svgEl('path', {
+				hysAreaEl = svgEl('path', {
 					'd': hysPath.area,
 					'fill': 'var(--zf-cool, #0ea5e9)',
 					'opacity': '0.07'
-				}));
-				svg.appendChild(svgEl('path', {
+				});
+				hysLineEl = svgEl('path', {
 					'd': hysPath.line,
 					'fill': 'none',
 					'stroke': 'var(--zf-cool, #0ea5e9)',
 					'stroke-width': '1.6',
 					'stroke-dasharray': '4,4',
 					'opacity': '0.68'
-				}));
+				});
+				svg.appendChild(hysAreaEl);
+				svg.appendChild(hysLineEl);
 			}
 
 			// Main curve fill + stroke
-			svg.appendChild(svgEl('path', { 'd': mainPath.area, 'fill': 'url(#zfanCurveGrad)' }));
-			svg.appendChild(svgEl('path', {
+			var mainAreaEl = svgEl('path', { 'd': mainPath.area, 'fill': 'url(#zfanCurveGrad)' });
+			var mainLineEl = svgEl('path', {
 				'd': mainPath.line,
 				'fill': 'none',
 				'stroke': 'var(--zf-brand, #2563eb)',
 				'stroke-width': '2.8',
 				'stroke-linejoin': 'round',
 				'stroke-linecap': 'round'
-			}));
+			});
+			svg.appendChild(mainAreaEl);
+			svg.appendChild(mainLineEl);
 
 			// Critical guard vertical line
 			if (draft.crit_guard && draft.temp_crit >= tMin && draft.temp_crit <= tMax) {
@@ -1677,7 +1804,7 @@ return view.extend({
 
 			// Night quiet ceiling shaded cap + horizontal line
 			if (draft.night_quiet_enable) {
-				var ny = mapY(clamp(parseInt(draft.night_max_duty, 10) || 0, 0, 255));
+				var ny = mapY(clamp(numOr(draft.night_max_duty, 0), 0, 255));
 				if (ny > pad.t) {
 					svg.appendChild(svgEl('rect', {
 						'x': pad.l, 'y': pad.t, 'width': pw, 'height': Math.max(0, ny - pad.t),
@@ -1700,8 +1827,8 @@ return view.extend({
 			sensorsList.forEach(function(s) {
 				if (!s || !s.valid || s.temp_c == null) return;
 				var idL = String(s.id || '').toLowerCase();
-				var grp = String(s.group || '').toLowerCase();
-				if (grp === 'modem' || idL.indexOf('modem') >= 0 || idL.indexOf('fm350') >= 0) {
+				var cat = String(s.category || '').toLowerCase();
+				if (cat === 'modem' || idL.indexOf('modem') >= 0 || idL.indexOf('fm350') >= 0) {
 					if (!modemSens || s.temp_c > modemSens.temp_c) modemSens = s;
 				} else if (!cpuSens || s.temp_c > cpuSens.temp_c) {
 					cpuSens = s;
@@ -1765,6 +1892,7 @@ return view.extend({
 
 				handle.addEventListener('pointerdown', function(ev) {
 					ev.preventDefault();
+					curveDragging = true;
 					if (handle.setPointerCapture)
 						handle.setPointerCapture(ev.pointerId);
 
@@ -1780,14 +1908,33 @@ return view.extend({
 						pts[idx].d = clamp(invY(sy), minD, maxD);
 						draft.preset = 'custom';
 						markDirty();
-						renderCurveEditor();
+						// Update SVG geometry in place without destroying DOM mid-drag
+						var nx = mapX(pts[idx].t);
+						var ny2 = mapY(pts[idx].d);
+						handle.setAttribute('cx', nx);
+						handle.setAttribute('cy', ny2);
+						label.setAttribute('x', nx);
+						label.setAttribute('y', ny2 - 12);
+						label.textContent = pts[idx].t + '°C/' + dutyToPct(pts[idx].d) + '%';
+						var mp = buildCurvePathData(pts, draft.curve_mode, mapX, mapY, tMin, tMax);
+						mainAreaEl.setAttribute('d', mp.area);
+						mainLineEl.setAttribute('d', mp.line);
+						if (hysAreaEl && hysLineEl && hys > 0 && pts.length >= 2) {
+							var hp = buildCurvePathData(pts.map(function(pt) { return { t: Math.max(tMin, pt.t - hys), d: pt.d }; }), draft.curve_mode, mapX, mapY, tMin, tMax);
+							hysAreaEl.setAttribute('d', hp.area);
+							hysLineEl.setAttribute('d', hp.line);
+						}
 					}
 					function onUp() {
+						curveDragging = false;
 						window.removeEventListener('pointermove', onMove);
 						window.removeEventListener('pointerup', onUp);
+						window.removeEventListener('pointercancel', onUp);
+						renderCurveEditor();
 					}
 					window.addEventListener('pointermove', onMove);
 					window.addEventListener('pointerup', onUp);
+					window.addEventListener('pointercancel', onUp);
 				});
 
 				svg.appendChild(handle);
@@ -1926,8 +2073,8 @@ return view.extend({
 				var mapTY = function(t) { return pad.t + ph - ((clamp(t, tLo, tHi) - tLo) / (tHi - tLo)) * ph; };
 				var mapDY = function(d) { return pad.t + ph - (clamp(d, 0, 255) / 255) * ph; };
 
-				var tSegs = [], tFirstX = null, tLastX = null;
-				var dSegs = [];
+				var tSegs = [], tFirstX = null, tLastX = null, tSinglePt = null;
+				var dSegs = [], dSinglePt = null;
 				pts.forEach(function(p, i) {
 					var x = mapIdxX(i);
 					if (p[1] !== null && p[1] !== undefined) {
@@ -1935,10 +2082,12 @@ return view.extend({
 						tSegs.push((tSegs.length === 0 ? 'M ' : 'L ') + x.toFixed(1) + ' ' + ty.toFixed(1));
 						if (tFirstX === null) tFirstX = x;
 						tLastX = x;
+						tSinglePt = { x: x, y: ty };
 					}
 					if (p[2] !== null && p[2] !== undefined) {
 						var dy = mapDY(p[2]);
 						dSegs.push((dSegs.length === 0 ? 'M ' : 'L ') + x.toFixed(1) + ' ' + dy.toFixed(1));
+						dSinglePt = { x: x, y: dy };
 					}
 				});
 
@@ -1947,9 +2096,8 @@ return view.extend({
 					var tArea = tLine + ' L ' + tLastX.toFixed(1) + ' ' + (pad.t + ph) + ' L ' + tFirstX.toFixed(1) + ' ' + (pad.t + ph) + ' Z';
 					svg.appendChild(svgEl('path', { 'd': tArea, 'fill': 'url(#zfanTempGrad)' }));
 					svg.appendChild(svgEl('path', { 'd': tLine, 'fill': 'none', 'stroke': '#f97316', 'stroke-width': '2.3', 'stroke-linejoin': 'round' }));
-				} else if (tSegs.length === 1) {
-					var lp = pts[pts.length - 1];
-					svg.appendChild(svgEl('circle', { 'cx': mapIdxX(pts.length - 1), 'cy': mapTY(lp[1] / 10.0), 'r': '4', 'fill': '#f97316' }));
+				} else if (tSegs.length === 1 && tSinglePt) {
+					svg.appendChild(svgEl('circle', { 'cx': tSinglePt.x, 'cy': tSinglePt.y, 'r': '4', 'fill': '#f97316' }));
 				}
 
 				if (dSegs.length >= 2) {
@@ -1957,9 +2105,8 @@ return view.extend({
 						'd': dSegs.join(' '), 'fill': 'none',
 						'stroke': 'var(--zf-brand, #2563eb)', 'stroke-width': '2', 'stroke-dasharray': '5,3', 'stroke-linejoin': 'round'
 					}));
-				} else if (dSegs.length === 1) {
-					var ld = pts[pts.length - 1];
-					svg.appendChild(svgEl('circle', { 'cx': mapIdxX(pts.length - 1), 'cy': mapDY(ld[2]), 'r': '4', 'fill': 'var(--zf-brand, #2563eb)' }));
+				} else if (dSegs.length === 1 && dSinglePt) {
+					svg.appendChild(svgEl('circle', { 'cx': dSinglePt.x, 'cy': dSinglePt.y, 'r': '4', 'fill': 'var(--zf-brand, #2563eb)' }));
 				}
 
 				// X-axis time ticks
@@ -2102,15 +2249,26 @@ return view.extend({
 			});
 		}
 
+		function ensureSelectOption(sel, val, label) {
+			var sVal = String(val);
+			var opts = sel.children || [];
+			var found = opts.some(function(o) { return String(o.value) === sVal; });
+			if (!found)
+				sel.appendChild(E('option', { 'value': sVal }, label));
+			sel.value = sVal;
+		}
+
 		function syncDraftToControls() {
 			inpPoll.value = String(draft.poll_interval ?? 5);
 			inpHys.value = String(draft.hysteresis ?? 4);
 			inpHold.value = String(draft.min_hold ?? 60);
-			selRampStep.value = String(draft.ramp_step ?? 0);
-			selEmaAlpha.value = String(draft.temp_ema_alpha ?? 0);
+			ensureSelectOption(selRampStep, draft.ramp_step ?? 0, '自定义 (' + (draft.ramp_step ?? 0) + '/轮)');
+			ensureSelectOption(selEmaAlpha, draft.temp_ema_alpha ?? 0, '自定义 (α=' + ((draft.temp_ema_alpha ?? 0) / 100).toFixed(2) + ')');
 			swKick.input.checked = !!draft.kickstart_enable;
 			inpKickDuty.value = String(draft.kickstart_duty ?? 200);
 			inpKickSec.value = String(draft.kickstart_sec ?? 2);
+			inpMinSpin.value = String(draft.min_spin_duty ?? 0);
+			swPwmInvert.input.checked = !!draft.pwm_invert;
 			swCrit.input.checked = !!draft.crit_guard;
 			inpCritTemp.value = String(draft.temp_crit ?? 95);
 			inpFailDuty.value = String(draft.fail_duty ?? 255);
@@ -2131,12 +2289,17 @@ return view.extend({
 			swWhEnable.input.checked = !!draft.webhook_enable;
 			swWhReuse.input.checked = draft.webhook_reuse_fm350 !== false;
 			selWhType.value = draft.webhook_type || 'custom';
-			inpWhUrl.value = draft.webhook_url || '';
-			if (!webhookSecretDirty) {
+			if (!webhookUrlDirty && !webhookUrlCleared) {
+				inpWhUrl.value = '';
+				inpWhUrl.setAttribute('placeholder', draft.webhook_url_set
+					? ((draft.webhook_url_masked || '已保存 Webhook URL') + '（留空保持不变）')
+					: 'https://...（留空且开启复用时自动读取 FM350 Webhook）');
+			}
+			if (!webhookSecretDirty && !webhookSecretCleared) {
 				inpWhSecret.value = '';
 				inpWhSecret.setAttribute('placeholder', draft.webhook_secret_set
 					? '已保存密钥（留空保持不变）'
-					: '可选 · Custom Bearer 密钥或 Telegram Chat ID');
+					: '可选 · 飞书签名密钥 / Custom Bearer / Telegram Chat ID');
 			}
 			selLogLevel.value = String(draft.log_level ?? 1);
 			updateSoftpwmVisibility();
@@ -2297,12 +2460,14 @@ return view.extend({
 			});
 			selAdapterPath.value = curSelPath;
 
-			if (!draftDirty) {
+			var activeEl = (typeof document !== 'undefined') ? document.activeElement : null;
+			var isEditingControl = !!(activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA'));
+			if (!draftDirty && !isEditingControl && !curveDragging) {
 				draft = cloneConfig(cfg);
 				clearDirty();
 				syncDraftToControls();
-			} else if (activeTab === 'curve') {
-				// Keep live dot updated even while editing curve
+			} else if (activeTab === 'curve' && !curveDragging && !isEditingControl) {
+				// Keep live dot updated when not actively dragging or editing curve controls
 				renderCurveEditor();
 			}
 
@@ -2344,6 +2509,11 @@ return view.extend({
 		}
 
 		function refreshNow() {
+			if (typeof document !== 'undefined' && document.hidden)
+				return Promise.resolve();
+			if (pollInFlight)
+				return Promise.resolve();
+			pollInFlight = true;
 			return Promise.all([
 				callStatus().catch(function() { return null; }),
 				callHistory().catch(function() { return null; })
@@ -2354,6 +2524,8 @@ return view.extend({
 					applyStatus(res[0]);
 					writeFanCache(res[0], historyData, logLines);
 				}
+			}).finally(function() {
+				pollInFlight = false;
 			});
 		}
 
@@ -2370,7 +2542,8 @@ return view.extend({
 			warningsBox,
 			cockpitPane,
 			curvePane,
-			hardwarePane
+			hardwarePane,
+			saveBar
 		]);
 	},
 

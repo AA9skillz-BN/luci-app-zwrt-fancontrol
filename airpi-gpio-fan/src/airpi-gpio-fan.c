@@ -138,11 +138,21 @@ module_param(fangpio, int, 0444);
 MODULE_PARM_DESC(fangpio, "Global GPIO number driving the fan (load time only)");
 
 static int cycle = 255;
-module_param(cycle, int, 0644);
+static int cycle_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops cycle_ops = {
+	.set = cycle_set,
+	.get = param_get_int,
+};
+module_param_cb(cycle, &cycle_ops, &cycle, 0644);
 MODULE_PARM_DESC(cycle, "Upper bound of the duty_cycle value (1-255)");
 
 static int period = 15000;
-module_param(period, int, 0644);
+static int period_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops period_ops = {
+	.set = period_set,
+	.get = param_get_int,
+};
+module_param_cb(period, &period_ops, &period, 0644);
 MODULE_PARM_DESC(period, "PWM period in microseconds (256-1000000)");
 
 static int fanen = 1;
@@ -295,6 +305,30 @@ static void fan_output_static_locked(int value)
 		value ? "HIGH (100%)" : "LOW (0%)");
 }
 
+/*
+ * Caller must hold fan_lock.  Apply current fanen/duty/cycle state without
+ * spinning up a 17 kHz hrtimer for static 0% (LOW) or 100% (HIGH) levels.
+ */
+static void fan_apply_output_locked(void)
+{
+	unsigned int val, limit;
+
+	if (!fan.desc)
+		return;
+
+	val = READ_ONCE(fan.duty);
+	limit = (unsigned int)READ_ONCE(cycle);
+	if (limit == 0)
+		limit = 1;
+
+	if (!READ_ONCE(fanen) || val == 0)
+		fan_output_static_locked(0);
+	else if (val >= limit)
+		fan_output_static_locked(1);
+	else
+		fan_timer_start_locked();
+}
+
 /* ------------------------------------------------------------------------ */
 /* /sys/kernel/duty_cycle                                                   */
 /* ------------------------------------------------------------------------ */
@@ -327,17 +361,7 @@ static ssize_t fan_duty_parse(const char *buf, size_t count)
 	 * through fan_timer_stop_locked(), which pulls the line low.
 	 */
 	mutex_lock(&fan_lock);
-	if (!fan.desc) {
-		mutex_unlock(&fan_lock);
-		return count;
-	}
-
-	if (!READ_ONCE(fanen) || val == 0)
-		fan_output_static_locked(0);
-	else if (val >= limit)
-		fan_output_static_locked(1);
-	else
-		fan_timer_start_locked();
+	fan_apply_output_locked();
 	mutex_unlock(&fan_lock);
 
 	return count;
@@ -574,6 +598,43 @@ static void fan_gpio_release(void)
 /* fanen parameter setter                                                   */
 /* ------------------------------------------------------------------------ */
 
+static int cycle_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v < 1 || v > 255)
+		return -EINVAL;
+
+	mutex_lock(&fan_lock);
+	*(int *)kp->arg = v;
+	if (READ_ONCE(fan.duty) > (unsigned int)v)
+		WRITE_ONCE(fan.duty, (unsigned int)v);
+	fan_apply_output_locked();
+	mutex_unlock(&fan_lock);
+
+	return 0;
+}
+
+static int period_set(const char *val, const struct kernel_param *kp)
+{
+	int v, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v < PWM_SLICES || v > 1000000)
+		return -EINVAL;
+
+	mutex_lock(&fan_lock);
+	*(int *)kp->arg = v;
+	mutex_unlock(&fan_lock);
+
+	return 0;
+}
+
 static int fanen_set(const char *val, const struct kernel_param *kp)
 {
 	int enable;
@@ -592,12 +653,7 @@ static int fanen_set(const char *val, const struct kernel_param *kp)
 	 * During module parameter parsing the GPIO has not been acquired yet,
 	 * so there is nothing to drive -- init reads the value afterwards.
 	 */
-	if (fan.desc) {
-		if (enable)
-			fan_timer_start_locked();
-		else
-			fan_timer_stop_locked();
-	}
+	fan_apply_output_locked();
 	mutex_unlock(&fan_lock);
 
 	return 0;
@@ -650,10 +706,7 @@ static int __init airpi_gpio_fan_init(void)
 	slices = (unsigned int)period / PWM_SLICES;
 
 	mutex_lock(&fan_lock);
-	if (READ_ONCE(fanen))
-		fan_timer_start_locked();
-	else
-		gpiod_set_value(fan.desc, 0);
+	fan_apply_output_locked();
 	mutex_unlock(&fan_lock);
 
 	pr_info(DRV_NAME ": loaded: gpio=%d cycle=%d period=%d us (%u slices of %u us) fanen=%d\n",

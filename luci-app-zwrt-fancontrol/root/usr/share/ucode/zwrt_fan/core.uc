@@ -1074,7 +1074,7 @@ function run_cmd_out(cmd) {
 	return out;
 }
 
-function read_modem_temp_live() {
+export function read_modem_temp_live() {
 	// Optional override for deterministic testing
 	let fake_modem = read_trim(sys_path('/tmp/zwrt-fan-mock-modem-temp'));
 	if (fake_modem != null && length(fake_modem) > 0) {
@@ -1726,6 +1726,12 @@ export function clear_selftest_req() {
 	unlink(run_dir() + '/selftest.json');
 }
 
+export function clear_temp_override(silent) {
+	unlink(run_dir() + '/override.json');
+	if (!silent)
+		signal_daemon_wake();
+}
+
 export function set_temp_override(duration_sec, duty, label) {
 	ensure_run_dir();
 	let sec = parse_int(duration_sec, 0);
@@ -1773,12 +1779,6 @@ export function read_temp_override(now) {
 		until: ov.until,
 		remaining_sec: ov.until - ts
 	};
-}
-
-export function clear_temp_override(silent) {
-	unlink(run_dir() + '/override.json');
-	if (!silent)
-		signal_daemon_wake();
 }
 
 export function resolve_webhook_cfg(cfg, c_override) {
